@@ -107,8 +107,8 @@ flux = out["flux"]  # kg m-2 s-1, shape (1, 1, 5)
 
 | Example | What it does |
 |---|---|
-| `examples/numpy_box_model.py` | Prints the bin thresholds and steps one cell forward with NumPy |
-| `examples/musica_box_model.py` | Adds the 5 bin fluxes to a MUSICA MICM box model as emission rates |
+| `examples/musica_box_model.py` | Runs the scheme in a MUSICA box model and compares the result with the closed-form solution |
+| `examples/dust/ginoux/ginoux_box_model.ipynb` | Runs the box model and plots the dust mass for each bin and the flux as a function of wind speed |
 
 ## Tests
 

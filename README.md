@@ -58,6 +58,9 @@ A placeholder folder has only a README with the content of the target list.
 | Aerosol optics | [`aerosol_optics`](quacs/aerosol_optics/) | [Ghan & Zaveri (2007)](quacs/aerosol_optics/ghan_zaveri/) | placeholder |
 | Aerosol and snow albedo | [`snow_albedo`](quacs/snow_albedo/) | [SNICAR-ADv3](quacs/snow_albedo/snicar_adv/) | placeholder |
 | Heterogeneous chemistry | [`heterogeneous_chem`](quacs/heterogeneous_chem/) | [Uptake on dust](quacs/heterogeneous_chem/dust_uptake/) | placeholder |
+| Heterogeneous chemistry | [`heterogeneous_chem`](quacs/heterogeneous_chem/) | [GEOS-Chem 14.8.0 dust uptake](quacs/heterogeneous_chem/dust_uptake_geoschem/) | implemented |
+| Heterogeneous chemistry | [`heterogeneous_chem`](quacs/heterogeneous_chem/) | [GEOS-Chem 14.8.0 acid uptake on dust](quacs/heterogeneous_chem/dust_acid_uptake_geoschem/) | implemented |
+| Heterogeneous chemistry | [`heterogeneous_chem`](quacs/heterogeneous_chem/) | [Dust uptake of Kumar et al. (2014)](quacs/heterogeneous_chem/dust_uptake_kumar2014/) | implemented |
 | Halogenated VSLS | [`vsls`](quacs/vsls/) | [CESM2-SLH sea-salt bromine](quacs/vsls/cesm2_slh/) | in progress |
 
 ## Installation

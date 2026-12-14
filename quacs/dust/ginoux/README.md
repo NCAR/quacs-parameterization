@@ -64,6 +64,10 @@ It sets three inputs of `dust_emission`. The wind speed comes from `u10` and `v1
 | `month` | Month that selects the column of `ch_dust` (1 to 12). Default 1. | 1 | scalar | MPAS-A |
 | `settings` | Tunable source coefficients. See `tunable_names(GinouxSettings)`. | - | - | constant |
 
+Missing values (NaN, infinite, or a fill value of 1e30 or more) give one `GinouxInputWarning` per call that names each input and its count of cells, for example `missing values in: u10 (12 cells), smois (1 cell)`. Only land cells count, and only inputs that the calculation reads (`u10` and `v10` where `dz8w` is 12 m or more, `u_phy` and `v_phy` where it is less), and a missing `chem_opt` raises `ValueError`.
+The settings are checked when a `GinouxSettings` is made: a value that cannot give a meaningful result raises `ValueError` with the field, the value and the rule, for example `wet_threshold = 0.0: must be positive`. `frac_s` that does not sum to its source total (1.1) warns, and a negative `ch_dust` is allowed and warns at the call.
+Mark water cells with `oro >= 1.5`: the flux there is 0 and the cell gives no warning.
+
 ## Outputs
 
 Destination is one of: MPAS-A state, MICM rate parameter, diagnostic.

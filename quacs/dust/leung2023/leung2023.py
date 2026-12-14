@@ -151,6 +151,186 @@ def _setting(value, source, what):
     return field(default=value, metadata={"source": source, "what": what})
 
 
+# ---------------------------------------------------------------------------
+# Settings check. Run when a settings object is made (also by dataclasses.replace).
+# ---------------------------------------------------------------------------
+# Rule of each setting, read from the formula that uses it:
+#   any        finite number; no other limit (an offset, slope or exponent can be negative)
+#   nonneg     0 or more: a scale factor on the flux or the threshold (0 turns the part off)
+#   positive   above 0: a size, density, temperature, pressure, or a divisor, logarithm or root
+#   above_one  above 1: a geometric standard deviation
+#   count      whole number above 0
+#   count0     whole number, 0 or more
+#   switch     True or False, not checked
+#   none       not checked here: `ndst` stops in `init_dust_vars` as the Fortran does
+_RULES = {
+    "sl00_a": "nonneg",
+    "sl00_gam": "nonneg",
+    "dp": "positive",
+    "dns_slt": "positive",
+    "fecan_a": "nonneg",
+    "cd0": "nonneg",
+    "ce": "any",
+    "ca": "any",
+    "c_tune": "nonneg",
+    "ust0_min": "positive",
+    "forc_rho_std": "positive",
+    "vai_mbl_thr": "positive",
+    "b_it": "nonneg",
+    "u_0": "any",
+    "c_e": "positive",
+    "z_sal": "positive",
+    "z0_sal": "positive",
+    "sd_exp": "any",
+    "sqrt2_lit": "positive",
+    "cbrt_lit": "any",
+    "clay_linear": "any",
+    "clay_quadratic": "any",
+    "wet_scale": "nonneg",
+    "wet_exp": "any",
+    "lai_offset": "any",
+    "lai_cap": "positive",
+    "gap_multiplier": "nonneg",
+    "drag_gate": "any",
+    "variance_neutral": "any",
+    "stability_coeff": "any",
+    "sd_floor": "positive",
+    "clay_cap": "nonneg",
+    "frag_cap": "any",
+    "coast_cutoff": "any",
+    "coast_scale": "nonneg",
+    "soil_particle_density": "positive",
+    "liquid_guard": "nonneg",
+    "weight_tolerance": "nonneg",
+    "organic_max": "positive",
+    "zsapric": "positive",
+    "zsoi1": "positive",
+    "cosby_base": "any",
+    "cosby_sand": "any",
+    "organic_porosity_base": "any",
+    "organic_porosity_slope": "any",
+    "organic_porosity_min": "any",
+    "source_medians": "sizes",
+    "source_gsds": "spreads",
+    "source_fractions": "fractions",
+    "bin_grid": "edges",
+    "ndst": "none",
+    "sz_nbr": "count",
+    "gsd_anl": "above_one",
+    "dns_aer": "positive",
+    "dmt_vma": "positive",
+    "eps_max": "any",
+    "setup_t": "positive",
+    "setup_p": "positive",
+    "mu_scale": "positive",
+    "mu_tref": "positive",
+    "mu_s": "positive",
+    "mu_offset": "any",
+    "slip_a": "any",
+    "slip_b": "any",
+    "slip_exp": "any",
+    "schmidt_exp": "any",
+    "impaction_exp": "any",
+    "re_cut1": "any",
+    "re_cut2": "any",
+    "re_cut3": "any",
+    "re_max": "any",
+    "drag_low_linear": "any",
+    "drag_low_log": "any",
+    "drag_mid_scale": "any",
+    "drag_mid_exp": "any",
+    "drag_high": "positive",
+    "convergence_average": "any",
+    "convergence_warn": "count0",
+    "use_drag_partition": "switch",
+    "use_intermittency": "switch",
+}
+_RULE_TEXT = {
+    "any": "must be a finite number",
+    "nonneg": "must not be negative",
+    "positive": "must be positive",
+    "above_one": "must be above 1",
+    "count": "must be a whole number above 0",
+    "count0": "must be a whole number, 0 or more",
+}
+_SEQUENCE_RULE = {
+    "source_medians": "positive",
+    "source_gsds": "above_one",
+    "source_fractions": "nonneg",
+}
+FRACTION_SUM_TOLERANCE = 1.0e-6
+
+
+def _as_numbers(name, value):
+    try:
+        return np.asarray(value, dtype=float)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} = {value!r}: must be a number") from None
+
+
+def _check_number(name, value, rule, each=False):
+    """Raise ValueError unless every element of `value` obeys `rule`."""
+    a = _as_numbers(name, value)
+    if not np.all(np.isfinite(a)):
+        raise ValueError(f"{name} = {value!r}: must be finite (not NaN or infinite)")
+    if rule in ("count", "count0") and not np.all(a == np.floor(a)):
+        good = False
+    else:
+        good = {
+            "any": True,
+            "nonneg": np.all(a >= 0.0),
+            "positive": np.all(a > 0.0),
+            "above_one": np.all(a > 1.0),
+            "count": np.all(a > 0.0),
+            "count0": np.all(a >= 0.0),
+        }[rule]
+    if not good:
+        raise ValueError(
+            f"{name} = {value!r}: " + ("each value " if each else "") + _RULE_TEXT[rule]
+        )
+    return a
+
+
+def _check_sequence(name, value, rule):
+    a = _as_numbers(name, value)
+    if a.ndim != 1:
+        raise ValueError(f"{name} = {value!r}: must be a list of numbers")
+    return _check_number(name, value, rule, each=True)
+
+
+def _check_settings(s):
+    """Raise ValueError for a setting that cannot give a meaningful result (see `_RULES`).
+
+    `ndst` and the length of `bin_grid` are not checked here: the Fortran stop of
+    `init_dust_vars` keeps its text. Source fractions that do not sum to 1 give a warning.
+    """
+    for name, rule in _RULES.items():
+        if rule in ("switch", "none", "sizes", "spreads", "fractions", "edges"):
+            continue
+        _check_number(name, getattr(s, name), rule)
+    sizes = {
+        name: _check_sequence(name, getattr(s, name), _SEQUENCE_RULE[name])
+        for name in ("source_medians", "source_gsds", "source_fractions")
+    }
+    count = sizes["source_medians"].size
+    for name in ("source_gsds", "source_fractions"):
+        if sizes[name].size != count:
+            raise ValueError(
+                f"{name} = {getattr(s, name)!r}: must have as many values as source_medians "
+                f"({count})"
+            )
+    edges = _check_sequence("bin_grid", s.bin_grid, "positive")
+    if not np.all(np.diff(edges) > 0.0):
+        raise ValueError(f"bin_grid = {s.bin_grid!r}: edges must increase")
+    total = float(np.sum(sizes["source_fractions"]))
+    if abs(total - 1.0) > FRACTION_SUM_TOLERANCE:
+        warnings.warn(
+            f"source_fractions = {s.source_fractions!r} sum to {total:g}, not 1",
+            LeungInputWarning,
+            stacklevel=4,
+        )
+
+
 @dataclass(frozen=True)
 class LeungSettings:
     sl00_a: float = _setting(SL00_A, "DUSTMod.F90:593", "dry threshold scale")
@@ -258,13 +438,53 @@ class LeungSettings:
     use_drag_partition: bool = _setting(True, "dust_leung2023.py:438", "enable vegetation drag")
     use_intermittency: bool = _setting(True, "dust_leung2023.py:457", "enable wind intermittency")
 
+    def __post_init__(self):
+        _check_settings(self)
+
 
 def tunable_names(settings_class):
     return tuple(item.name for item in fields(settings_class))
 
 
 class LeungInputWarning(UserWarning):
-    """Input outside the physical domain of the pinned CTSM calculation."""
+    """Missing input, input outside the physical domain of the pinned CTSM calculation, or
+    source fractions that do not sum to 1."""
+
+
+MISSING_LIMIT = 1.0e30  # a value of this size or more is a fill value (CESM uses 1e36)
+
+
+def _is_missing(x):
+    """True where a value is NaN, infinite or a fill value (absolute value 1e30 or more)."""
+    try:
+        a = np.asarray(x, dtype=float)
+    except (TypeError, ValueError):
+        return np.zeros(np.shape(x), dtype=bool)
+    with np.errstate(invalid="ignore"):
+        return ~np.isfinite(a) | (np.abs(a) >= MISSING_LIMIT)
+
+
+def _warn_missing(entries, stacklevel=3):
+    """One `LeungInputWarning` that names each input with missing values.
+
+    `entries` is a list of `(name, values, cells)`. A value counts only on the cells where the
+    calculation uses it. The array of a soil layer input has the layers on its last axis, and a
+    cell counts when any layer is missing. An entry whose values are None is skipped.
+    """
+    found = []
+    for name, values, cells in entries:
+        if values is None:
+            continue
+        miss = _is_missing(values)
+        if name.endswith("_layers"):
+            miss = np.any(miss, axis=-1)
+        count = int(np.count_nonzero(miss & cells))
+        if count:
+            found.append(f"{name} ({count} {'cell' if count == 1 else 'cells'})")
+    if found:
+        warnings.warn(
+            "missing values in: " + ", ".join(found), LeungInputWarning, stacklevel=stacklevel
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -423,7 +643,7 @@ def initialize(clay_file, rockfrc_file, vegefrc_file, sparfrc_file, roughfct_fil
 # ---------------------------------------------------------------------------
 # Core parameterization returns the pre-split flux used by the CTSM driver.
 # ---------------------------------------------------------------------------
-def dust_emission(
+def _dust_emission(
     ustar,
     rhoa,
     gwc,
@@ -439,22 +659,7 @@ def dust_emission(
     return_diagnostics=False,
     mobile_fraction=None,
 ):
-    """
-    Total vertical dust emission flux, Leung (2023) active K14 impact-threshold path.
-
-    Parameters
-    ----------
-    ustar, rhoa, gwc, lai, frac_sno : np.ndarray [x, y]   dynamic met (see module doc)
-    pct_clay, rockfrc, vegefrc, sparfrc, roughfct : np.ndarray [x, y]   static
-    liqfrac : np.ndarray [x, y] or float   liquid soil-water fraction [-]
-    settings : LeungSettings   source-pinned coefficients and two model switches
-    return_diagnostics : bool   also return a dict of intermediate fields
-
-    Returns
-    -------
-    F : np.ndarray [x, y]   total dust emission flux [kg m^-2 s^-1]
-        (plus diagnostics dict if return_diagnostics)
-    """
+    """`dust_emission` without the check for missing values."""
     s = LeungSettings() if settings is None else settings
     ustar = np.asarray(ustar, dtype=float)
     rhoa = np.asarray(rhoa, dtype=float)
@@ -531,6 +736,78 @@ def dust_emission(
             f_clay=f_clay,
         )
     return F
+
+
+def dust_emission(
+    ustar,
+    rhoa,
+    gwc,
+    lai,
+    frac_sno,
+    pct_clay,
+    rockfrc,
+    vegefrc,
+    sparfrc,
+    roughfct,
+    liqfrac=1.0,
+    settings=None,
+    return_diagnostics=False,
+    mobile_fraction=None,
+):
+    """
+    Total vertical dust emission flux, Leung (2023) active K14 impact-threshold path.
+
+    Parameters
+    ----------
+    ustar, rhoa, gwc, lai, frac_sno : np.ndarray [x, y]   dynamic met (see module doc)
+    pct_clay, rockfrc, vegefrc, sparfrc, roughfct : np.ndarray [x, y]   static
+    liqfrac : np.ndarray [x, y] or float   liquid soil-water fraction [-]
+    settings : LeungSettings   source-pinned coefficients and two model switches
+    return_diagnostics : bool   also return a dict of intermediate fields
+
+    Returns
+    -------
+    F : np.ndarray [x, y]   total dust emission flux [kg m^-2 s^-1]
+        (plus diagnostics dict if return_diagnostics)
+
+    Missing values (NaN, infinite or 1e30 or more) give one `LeungInputWarning` that names each
+    argument and its count of cells. Every cell counts, except the cells where a given
+    `mobile_fraction` is 0. The calculation does not change.
+    """
+    result = _dust_emission(
+        ustar,
+        rhoa,
+        gwc,
+        lai,
+        frac_sno,
+        pct_clay,
+        rockfrc,
+        vegefrc,
+        sparfrc,
+        roughfct,
+        liqfrac,
+        settings,
+        return_diagnostics,
+        mobile_fraction,
+    )
+    cells = True if mobile_fraction is None else np.asarray(mobile_fraction) != 0.0
+    _warn_missing(
+        [
+            ("ustar", ustar, cells),
+            ("rhoa", rhoa, cells),
+            ("gwc", gwc, cells),
+            ("lai", lai, cells),
+            ("frac_sno", frac_sno, cells),
+            ("pct_clay", pct_clay, cells),
+            ("rockfrc", rockfrc, cells),
+            ("vegefrc", vegefrc, cells),
+            ("sparfrc", sparfrc, cells),
+            ("roughfct", roughfct, cells),
+            ("liqfrac", liqfrac, cells),
+            ("mobile_fraction", mobile_fraction, cells),
+        ]
+    )
+    return result
 
 
 def init_dust_vars(settings=None):
@@ -625,8 +902,8 @@ def init_dust_vars(settings=None):
     }
 
 
-def dust_dry_dep(ustar, rhoa, forc_pbot, forc_t, ram1, settings=None, setup=None):
-    """Pinned DustDryDep turbulent deposition velocity for four dust bins."""
+def _dust_dry_dep(ustar, rhoa, forc_pbot, forc_t, ram1, settings=None, setup=None):
+    """`dust_dry_dep` without the check for missing values."""
     s = LeungSettings() if settings is None else settings
     setup = init_dust_vars(s) if setup is None else setup
     diameter = setup["dmt_vwr"]
@@ -654,6 +931,25 @@ def dust_dry_dep(ustar, rhoa, forc_pbot, forc_t, ram1, settings=None, setup=None
         )
         velocity = 1.0 / turbulent_resistance
     return {"vlc_trb": velocity, "vlc_grv": grav_velocity, "slp_crc": slip, "rss_lmn": resistance}
+
+
+def dust_dry_dep(ustar, rhoa, forc_pbot, forc_t, ram1, settings=None, setup=None):
+    """Pinned DustDryDep turbulent deposition velocity for four dust bins.
+
+    Missing values (NaN, infinite or 1e30 or more) give one `LeungInputWarning` that names each
+    argument and its count of cells. The calculation does not change.
+    """
+    result = _dust_dry_dep(ustar, rhoa, forc_pbot, forc_t, ram1, settings, setup)
+    _warn_missing(
+        [
+            ("ustar", ustar, True),
+            ("rhoa", rhoa, True),
+            ("forc_pbot", forc_pbot, True),
+            ("forc_t", forc_t, True),
+            ("ram1", ram1, True),
+        ]
+    )
+    return result
 
 
 def leung_dust_driver(
@@ -753,25 +1049,68 @@ def leung_dust_driver(
     )
     if np.any(((mobile < 0.0) | (mobile > 1.0)) & ~lake):
         raise ValueError("DUSTMod.F90:519 mobile fraction outside [0,1]")
+    # Range check. Emission inputs count on active patches that are not lakes, deposition inputs
+    # (ustar, rhoa, forc_pbot, forc_t, ram1) on every active patch. A missing value is not out of
+    # range: its own warning names it. So an ocean patch with patch_active=False gives no warning.
+    land_cells = active & ~lake
+
+    def out_of_range(condition, values, cells):
+        return np.any(condition & ~_is_missing(values) & cells)
+
+    soil_present = ~(_is_missing(h2osoi_vol) | _is_missing(sand) | _is_missing(organic))
     impossible = (
-        np.any(~np.isfinite(gwc))
-        or np.any(om_frac < 0.0)
-        or np.any((sand < 0.0) | (sand > 100.0))
-        or np.any((clay < 0.0) | (clay > 100.0))
-        or np.any(np.asarray(h2osoi_vol) < 0.0)
-        or np.any(np.asarray(h2osoi_liq) < 0.0)
-        or np.any(np.asarray(h2osoi_ice) < 0.0)
-        or np.any(np.asarray(rhoa) <= 0.0)
-        or np.any(np.asarray(ustar) < 0.0)
-        or np.any(np.asarray(forc_pbot) <= 0.0)
-        or np.any(np.asarray(forc_t) <= 0.0)
-        or np.any(np.asarray(ram1) < 0.0)
-        or np.any((np.asarray(land_fraction) < 0.0) | (np.asarray(land_fraction) > 1.0))
-        or np.any(weight < 0.0)
+        np.any(~np.isfinite(gwc) & soil_present & land_cells)
+        or out_of_range(om_frac < 0.0, organic, land_cells)
+        or out_of_range((sand < 0.0) | (sand > 100.0), sand, land_cells)
+        or out_of_range((clay < 0.0) | (clay > 100.0), clay, land_cells)
+        or out_of_range(np.asarray(h2osoi_vol) < 0.0, h2osoi_vol, land_cells)
+        or out_of_range(np.asarray(h2osoi_liq) < 0.0, h2osoi_liq, land_cells)
+        or out_of_range(np.asarray(h2osoi_ice) < 0.0, h2osoi_ice, land_cells)
+        or out_of_range(np.asarray(rhoa) <= 0.0, rhoa, active)
+        or out_of_range(np.asarray(ustar) < 0.0, ustar, active)
+        or out_of_range(np.asarray(forc_pbot) <= 0.0, forc_pbot, active)
+        or out_of_range(np.asarray(forc_t) <= 0.0, forc_t, active)
+        or out_of_range(np.asarray(ram1) < 0.0, ram1, active)
+        or out_of_range(
+            (np.asarray(land_fraction) < 0.0) | (np.asarray(land_fraction) > 1.0),
+            land_fraction,
+            land_cells,
+        )
+        or out_of_range(weight < 0.0, weight, land_cells)
+    )
+    # Missing values. One warning for the whole call. Emission inputs count on the patches that
+    # can emit (active, not a lake, land unit type 1 or 2), deposition inputs on every active
+    # patch. Real maps hold fill values over the ocean.
+    can_emit = allowed & active & ~lake
+    _warn_missing(
+        [
+            ("ustar", ustar, active),
+            ("rhoa", rhoa, active),
+            ("h2osoi_vol", h2osoi_vol, can_emit),
+            ("tlai", tlai, can_emit),
+            ("tsai", tsai, can_emit),
+            ("frac_sno", frac_sno, can_emit),
+            ("pct_sand", pct_sand, can_emit),
+            ("pct_clay", pct_clay, can_emit),
+            ("organic", organic, can_emit),
+            ("h2osoi_liq", h2osoi_liq, can_emit),
+            ("h2osoi_ice", h2osoi_ice, can_emit),
+            ("land_fraction", land_fraction, can_emit),
+            ("patch_wtlunit", weight, can_emit),
+            ("rockfrc", rockfrc, can_emit),
+            ("vegefrc", vegefrc, can_emit),
+            ("sparfrc", sparfrc, can_emit),
+            ("roughfct", roughfct, can_emit),
+            ("forc_pbot", forc_pbot, active),
+            ("forc_t", forc_t, active),
+            ("ram1", ram1, active),
+            ("pct_sand_layers", pct_sand_layers, can_emit),
+            ("pct_clay_layers", pct_clay_layers, can_emit),
+        ]
     )
     if impossible:
         warnings.warn("CTSM soil input outside physical range", LeungInputWarning)
-    flux, diagnostics = dust_emission(
+    flux, diagnostics = _dust_emission(
         ustar,
         rhoa,
         gwc,
@@ -791,7 +1130,7 @@ def leung_dust_driver(
     flux = np.where(np.asarray(land_fraction) < s.coast_cutoff, flux * s.coast_scale, flux)
     setup = init_dust_vars(s) if setup is None else setup
     bins = flux[..., None] * setup["ovr_src_snk_mss"].sum(axis=0)
-    dep = dust_dry_dep(
+    dep = _dust_dry_dep(
         np.asarray(ustar),
         np.asarray(rhoa),
         np.asarray(forc_pbot),

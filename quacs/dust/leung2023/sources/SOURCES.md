@@ -51,8 +51,8 @@ Each cited line or range is one row. A Python line with two citations gives two 
 | 14 | leung2023.py:62 | DUSTMod.F90 | 596 | impact threshold uses dry threshold | 596 uses tmp2 (dry), not the wet factor | MATCH |
 | 15 | leung2023.py:65 | DUSTMod.F90 | 593 | Dp = 130 um in code | 593 uses 130.0e-6 | MATCH |
 | 16 | leung2023.py:67 | DUSTMod.F90 | 788 | stability hardcoded to 0 | 788 stblty(p) = 0 | MATCH |
-| 17 | leung2023.py:791 | DUSTMod.F90 | 758 | coastal discard, *1e-3 where land frac < 0.5 | 758 condition frac(g) < 0.5. The *1e-3 is on 759 | MATCH (note 1) |
-| 18 | leung2023.py:793 | DUSTMod.F90 | 829 | Zender bin partition, applied downstream | 829 loop over ndst, inside flx_mss_vrt_dst_prt block 826-834 | MATCH |
+| 17 | leung2023.py:1130 | DUSTMod.F90 | 758 | coastal discard, *1e-3 where land frac < 0.5 | 758 condition frac(g) < 0.5. The *1e-3 is on 759 | MATCH (note 1) |
+| 18 | leung2023.py:1132 | DUSTMod.F90 | 829 | Zender bin partition, applied downstream | 829 loop over ndst, inside flx_mss_vrt_dst_prt block 826-834 | MATCH |
 | 19 | leung2023.py:73 | DUSTMod.F90 | 382 | cst_slt = 2.61 declared, dead in this path | 382 declaration. The only other use, at 729, sits in a commented-out block | MATCH |
 | 20 | leung2023.py:114 | DUSTMod.F90 | 593 | S&L00 threshold | 593 | MATCH |
 | 21 | leung2023.py:118 | DUSTMod.F90 | 393 | DNS_SLT = 2650 | 393 dns_slt = 2650.0 | MATCH |
@@ -64,31 +64,31 @@ Each cited line or range is one row. A Python line with two citations gives two 
 | 27 | leung2023.py:144 | DUSTMod.F90 | 806 | sqrt(2) literal 1.414 | 806 erf(... / (1.414_r8 * u_sd)) | MATCH |
 | 28 | leung2023.py:144 | DUSTMod.F90 | 808 | sqrt(2) literal 1.414 | 808 same form for prb_crs_impct_thr | MATCH |
 | 29 | leung2023.py:145 | DUSTMod.F90 | 633 | cube root written as **0.3333 | 633 (...)**(0.3333_r8) | MATCH |
-| 30 | leung2023.py:271 | DUSTMod.F90 | 593-596 | S&L00 threshold and impact | 593-596 | MATCH |
-| 31 | leung2023.py:293 | DUSTMod.F90 | 571-577 | Fecan moisture factor | 571-577 | MATCH |
-| 32 | leung2023.py:293 | SoilStateInitTimeConstMod.F90 | 675 | threshold L675. File not named in comment, checked here | 675 gwc_thr_col | MATCH (note 3) |
-| 33 | leung2023.py:313 | DUSTMod.F90 | 623-641 | drag partition | 623-641 | MATCH |
-| 34 | leung2023.py:336 | DUSTMod.F90 | 778-811 | intermittency factor | 778-811 | MATCH |
-| 35 | leung2023.py:342 | DUSTMod.F90 | 788 | stability = 0 | 788 | MATCH |
-| 36 | leung2023.py:360 | DUSTMod.F90 | 791-792 | u_sd guard 0.001 | 791 else branch, 792 u_sd = 0.001 | MATCH |
-| 37 | leung2023.py:166 | DUSTMod.F90 | 390 | C_tune default 0.05 | 390 C_tune = 0.05 | MATCH |
-| 38 | leung2023.py:462 | SoilStateInitTimeConstMod.F90 | 676 | clay capped at 0.20 | 676 | MATCH |
-| 39 | leung2023.py:465 | DUSTMod.F90 | 505-511 | bare/mobile fraction | 505-511 | MATCH |
-| 40 | leung2023.py:473 | DUSTMod.F90 | 593-596 | thresholds | 593-596 | MATCH |
-| 41 | leung2023.py:480 | DUSTMod.F90 | 605-612 | standardized threshold, Cd, frag exponent | 605-612 | MATCH |
-| 42 | leung2023.py:484 | DUSTMod.F90 | 610-612 | frag exponent cap at 3 | 610-612 | MATCH |
-| 43 | leung2023.py:486 | DUSTMod.F90 | 623-641 | drag partition on wind | 623-641 | MATCH |
-| 44 | leung2023.py:489 | DUSTMod.F90 | 623 | Fortran condition for drag partition | 623 lnd_frc_mbl > 0 .AND. tlai_lu <= 1 | MATCH |
-| 45 | leung2023.py:494 | DUSTMod.F90 | 724 | impact-threshold gate | 724 | MATCH |
-| 46 | leung2023.py:494 | DUSTMod.F90 | 752 | impact-threshold flux | 752 | MATCH |
-| 47 | leung2023.py:507 | DUSTMod.F90 | 755 | bare-fraction, tuning, liqfrac scaling | 755 | MATCH |
-| 48 | leung2023.py:510 | DUSTMod.F90 | 778-811 | intermittency factor | 778-811 | MATCH |
-| 49 | leung2023.py:510 | DUSTMod.F90 | 814-818 | NaN-safe multiply by intermittency | 814 NaN test, 817 multiply | MATCH |
-| 50 | tests/test_leung2023.py:530 | DUSTMod.F90 | 593 | Dp = 130 um | 593 | MATCH |
-| 51 | tests/test_leung2023.py:535 | SoilStateInitTimeConstMod.F90 | 675 | Fecan a must be 2 | 675 contains 0.01_r8*2_r8 | MATCH |
-| 52 | tests/test_leung2023.py:551 | DUSTMod.F90 | 596 | u_it = B_it * dry threshold, moisture independent | 596 | MATCH |
-| 53 | tests/test_leung2023.py:648 | DUSTMod.F90 | 790 | u_sd = u_s * 12^0.333 | 790 | MATCH |
-| 54 | tests/test_leung2023.py:679 | DUSTMod.F90 | 755 | liqfrac enters linearly | 755 | MATCH |
+| 30 | leung2023.py:491 | DUSTMod.F90 | 593-596 | S&L00 threshold and impact | 593-596 | MATCH |
+| 31 | leung2023.py:513 | DUSTMod.F90 | 571-577 | Fecan moisture factor | 571-577 | MATCH |
+| 32 | leung2023.py:513 | SoilStateInitTimeConstMod.F90 | 675 | threshold L675. File not named in comment, checked here | 675 gwc_thr_col | MATCH (note 3) |
+| 33 | leung2023.py:533 | DUSTMod.F90 | 623-641 | drag partition | 623-641 | MATCH |
+| 34 | leung2023.py:556 | DUSTMod.F90 | 778-811 | intermittency factor | 778-811 | MATCH |
+| 35 | leung2023.py:562 | DUSTMod.F90 | 788 | stability = 0 | 788 | MATCH |
+| 36 | leung2023.py:580 | DUSTMod.F90 | 791-792 | u_sd guard 0.001 | 791 else branch, 792 u_sd = 0.001 | MATCH |
+| 37 | leung2023.py:346 | DUSTMod.F90 | 390 | C_tune default 0.05 | 390 C_tune = 0.05 | MATCH |
+| 38 | leung2023.py:667 | SoilStateInitTimeConstMod.F90 | 676 | clay capped at 0.20 | 676 | MATCH |
+| 39 | leung2023.py:670 | DUSTMod.F90 | 505-511 | bare/mobile fraction | 505-511 | MATCH |
+| 40 | leung2023.py:678 | DUSTMod.F90 | 593-596 | thresholds | 593-596 | MATCH |
+| 41 | leung2023.py:685 | DUSTMod.F90 | 605-612 | standardized threshold, Cd, frag exponent | 605-612 | MATCH |
+| 42 | leung2023.py:689 | DUSTMod.F90 | 610-612 | frag exponent cap at 3 | 610-612 | MATCH |
+| 43 | leung2023.py:691 | DUSTMod.F90 | 623-641 | drag partition on wind | 623-641 | MATCH |
+| 44 | leung2023.py:694 | DUSTMod.F90 | 623 | Fortran condition for drag partition | 623 lnd_frc_mbl > 0 .AND. tlai_lu <= 1 | MATCH |
+| 45 | leung2023.py:699 | DUSTMod.F90 | 724 | impact-threshold gate | 724 | MATCH |
+| 46 | leung2023.py:699 | DUSTMod.F90 | 752 | impact-threshold flux | 752 | MATCH |
+| 47 | leung2023.py:712 | DUSTMod.F90 | 755 | bare-fraction, tuning, liqfrac scaling | 755 | MATCH |
+| 48 | leung2023.py:715 | DUSTMod.F90 | 778-811 | intermittency factor | 778-811 | MATCH |
+| 49 | leung2023.py:715 | DUSTMod.F90 | 814-818 | NaN-safe multiply by intermittency | 814 NaN test, 817 multiply | MATCH |
+| 50 | tests/test_leung2023.py:616 | DUSTMod.F90 | 593 | Dp = 130 um | 593 | MATCH |
+| 51 | tests/test_leung2023.py:621 | SoilStateInitTimeConstMod.F90 | 675 | Fecan a must be 2 | 675 contains 0.01_r8*2_r8 | MATCH |
+| 52 | tests/test_leung2023.py:637 | DUSTMod.F90 | 596 | u_it = B_it * dry threshold, moisture independent | 596 | MATCH |
+| 53 | tests/test_leung2023.py:734 | DUSTMod.F90 | 790 | u_sd = u_s * 12^0.333 | 790 | MATCH |
+| 54 | tests/test_leung2023.py:765 | DUSTMod.F90 | 755 | liqfrac enters linearly | 755 | MATCH |
 
 Result counts: 54 checked. MATCH 54. OFFSET 0. MISSING 0.
 

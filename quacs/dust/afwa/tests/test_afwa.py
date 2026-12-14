@@ -1,5 +1,6 @@
 """Tests for quacs.dust.afwa."""
 
+import warnings
 from dataclasses import replace
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from quacs.dust.afwa.afwa import (
     POROSITY_TABLE,
     REFF_SALT,
     SPOINT,
+    AfwaInputWarning,
     AfwaSettings,
     afwa_dust_driver,
     dust_emission_afwa,
@@ -936,8 +938,6 @@ AFWA_SETTING_CHANGES = {
     "iw_size_power": _scale,
     "iw_drag_power": _scale,
     "iw_diam_power": _scale,
-    # Scaling it cancels in the normalized area fraction, so 0 (0/0 = NaN) is the probe.
-    "surface_geometry": lambda value: 0.0,
     "loft_height": _scale,
     "extinction": _scale_first,
     "visibility_scale": _scale,
@@ -968,7 +968,12 @@ def _afwa_outputs(settings):
     return np.concatenate(result)
 
 
-@pytest.mark.parametrize("name", tunable_names(AfwaSettings))
+# Scaling it cancels in the normalized area fraction, and 0 (0/0 = NaN) is now refused, so no
+# valid value changes an output. `test_surface_geometry_cancels_in_the_area_fraction...` covers it.
+AFWA_SETTING_CANCELS = {"surface_geometry"}
+
+
+@pytest.mark.parametrize("name", sorted(set(tunable_names(AfwaSettings)) - AFWA_SETTING_CANCELS))
 def test_each_setting_reaches_an_output_so_tuning_it_is_never_silently_ignored(name):
     base = AfwaSettings()
     changed = AFWA_SETTING_CHANGES[name](getattr(base, name))
@@ -1255,3 +1260,514 @@ def test_driver_uses_first_soil_layer(cell):
     np.testing.assert_array_equal(afwa_dust_driver(**changed)["flux"], base["flux"])
     changed["smois"][:, 0, :] = 0.2
     assert not np.array_equal(afwa_dust_driver(**changed)["flux"], base["flux"])
+
+
+# ---------------------------------------------------------------------------
+# Missing inputs: one warning per call, no change of any number
+# ---------------------------------------------------------------------------
+def _calls(function, **kwargs):
+    """Result of `function` and the warnings of the scheme (UserWarning) that it gave."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = function(**kwargs)
+    return result, [w for w in caught if issubclass(w.category, UserWarning)]
+
+
+def _grid(cell, n):
+    """`n` copies of the cell along x, so a test can break one cell and keep the others."""
+    out = {}
+    for name, value in cell.items():
+        value = np.asarray(value)
+        out[name] = np.repeat(value, n, axis=0)
+    return out
+
+
+def _driver_grid(cell, n):
+    """Driver inputs for `n` identical cells along x."""
+    inputs = _driver_test_inputs(_grid(cell, n))
+    for name in ("dust", "dz8w", "u10", "v10", "emis_dust", "tot_edust", "dustin"):
+        inputs[name] = np.repeat(inputs[name], n, axis=0)
+    return inputs
+
+
+def _gap(value, fill=np.nan):
+    return np.full_like(np.asarray(value, dtype=float), fill)
+
+
+# (input, extra arguments that select it). Each input is set missing on a land cell that emits.
+MISSING_CASES = [
+    ("ustar", {}),
+    ("volsm", {}),
+    ("airden", {}),
+    ("znt", {}),
+    ("snowh", {}),
+    ("erod", {}),
+    ("clay", {}),
+    ("sand", {}),
+    ("oro", {}),
+    ("vegfra", dict(dust_veg=1, vegfra=np.array([[2.0]]))),
+    ("lai_vegmask", dict(dust_veg=2, lai_vegmask=np.array([[1.0]]))),
+    ("erod_dri", dict(dust_dsr=1, erod_dri=np.array([[[0.2, 0.1, 0.1]]]))),
+    ("clay_nga", dict(dust_soils=1, clay_nga=np.array([[0.1]]), sand_nga=np.array([[0.6]]))),
+    ("sand_nga", dict(dust_soils=1, clay_nga=np.array([[0.1]]), sand_nga=np.array([[0.6]]))),
+]
+
+
+@pytest.mark.parametrize("name,extra", MISSING_CASES)
+def test_a_missing_flux_input_warns_once_by_name_and_leaves_the_flux_unchanged(cell, name, extra):
+    """A NaN input used to give a quiet wrong flux; the warning must name it, and only it."""
+    inputs = {**cell, **extra}
+    inputs[name] = _gap(inputs[name])
+    result, caught = _calls(dust_emission_afwa, **inputs)
+    assert [str(w.message) for w in caught] == [f"missing values in: {name} (1 cell)"]
+    assert caught[0].category is AfwaInputWarning
+    np.testing.assert_array_equal(result, afwa._dust_emission_afwa(**inputs))
+
+
+@pytest.mark.parametrize("fill", [1.0e36, np.inf, -1.0e30])
+def test_fill_values_count_as_missing_because_host_files_use_1e36(cell, fill):
+    inputs = {**cell, "ustar": _gap(cell["ustar"], fill)}
+    _, caught = _calls(dust_emission_afwa, **inputs)
+    assert [str(w.message) for w in caught] == ["missing values in: ustar (1 cell)"]
+
+
+def test_the_message_counts_cells_per_input_in_one_warning(cell):
+    inputs = _grid(cell, 4)
+    inputs["ustar"][:3] = np.nan
+    inputs["znt"][2] = np.nan
+    _, caught = _calls(dust_emission_afwa, **inputs)
+    assert [str(w.message) for w in caught] == ["missing values in: ustar (3 cells), znt (1 cell)"]
+
+
+def test_one_missing_value_gives_no_second_warning_from_the_old_range_checks(cell):
+    """Texture, erodibility and moisture used to warn 'outside' for NaN: one cause, one message."""
+    for name in ("clay", "sand", "erod", "volsm"):
+        _, caught = _calls(dust_emission_afwa, **{**cell, name: _gap(cell[name])})
+        assert len(caught) == 1, name
+    _, caught = _calls(dust_emission_afwa, **{**cell, "clay": _gap(cell["clay"], 1.0e36)})
+    assert len(caught) == 1
+
+
+def test_unselected_optional_inputs_do_not_warn_because_the_scheme_ignores_them(cell):
+    inputs = {
+        **cell,
+        "vegfra": _gap(cell["oro"]),
+        "lai_vegmask": _gap(cell["oro"]),
+        "erod_dri": _gap(cell["erod"]),
+        "clay_nga": _gap(cell["oro"]),
+        "sand_nga": _gap(cell["oro"]),
+    }
+    _, caught = _calls(dust_emission_afwa, **inputs)
+    assert caught == []
+
+
+def test_missing_values_on_water_cells_do_not_warn_because_nothing_is_calculated_there(cell):
+    inputs = _grid(cell, 2)
+    inputs["oro"][1] = 2.0
+    for name in ("ustar", "volsm", "airden", "znt", "snowh", "erod", "clay", "sand"):
+        inputs[name][1] = np.nan
+    flux, caught = _calls(dust_emission_afwa, **inputs)
+    assert caught == []
+    assert flux[1].sum() == 0.0
+    np.testing.assert_array_equal(flux[0], dust_emission_afwa(**cell)[0])
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        pytest.param(dict(isltyp=np.array([[3], [16]])), id="masked soil type 16"),
+        pytest.param(dict(snowh=np.array([[0.0], [0.5]])), id="snow above 0.01 m"),
+        pytest.param(dict(znt=np.array([[0.01], [0.5]])), id="roughness above 0.2 m"),
+        pytest.param(dict(erod=np.array([[[0.8, 0, 0]], [[0, 0, 0]]])), id="no erodibility"),
+    ],
+)
+def test_missing_values_on_cells_that_cannot_emit_do_not_warn(cell, block):
+    inputs = {**_grid(cell, 2), **block}
+    for name in ("ustar", "volsm", "airden", "clay", "sand"):
+        inputs[name] = inputs[name].astype(float)
+        inputs[name][1] = np.nan
+    _, caught = _calls(dust_emission_afwa, **inputs)
+    assert caught == []
+
+
+def test_a_missing_mask_input_counts_only_where_the_other_masks_leave_the_cell_open(cell):
+    """Missing snow decides whether the cell emits, so it counts, unless the cell is closed."""
+    inputs = _grid(cell, 3)
+    inputs["snowh"][:] = np.nan
+    inputs["znt"][1] = 0.5  # closed by roughness: its snow depth is not used
+    _, caught = _calls(dust_emission_afwa, **inputs)
+    assert [str(w.message) for w in caught] == ["missing values in: snowh (2 cells)"]
+
+
+def test_a_missing_land_mask_counts_on_every_cell_because_it_decides_if_the_cell_is_land(cell):
+    inputs = _grid(cell, 2)
+    inputs["oro"][:] = np.nan
+    _, caught = _calls(dust_emission_afwa, **inputs)
+    assert [str(w.message) for w in caught] == ["missing values in: oro (2 cells)"]
+
+
+@pytest.mark.parametrize(
+    "name", ["dust_veg", "dust_smois", "sf_surface_physics", "dust_dsr", "dust_soils"]
+)
+def test_a_missing_option_switch_is_an_error_because_it_selects_a_formula(cell, name):
+    with pytest.raises(ValueError, match=name):
+        dust_emission_afwa(**cell, **{name: np.nan})
+
+
+@pytest.mark.parametrize("value", [-1, 3, 99])
+def test_an_unknown_switch_number_still_takes_the_fortran_default_branch(cell, value):
+    """WRF's ELSE branch covers every other number; only a missing switch is an error."""
+    base = dust_emission_afwa(**cell)
+    for name in ("dust_veg", "dust_smois", "sf_surface_physics"):
+        np.testing.assert_array_equal(dust_emission_afwa(**cell, **{name: value}), base)
+
+
+# --- driver ---
+def _driver_gap(inputs, name):
+    changed = dict(inputs)
+    value = inputs[name]
+    if name == "dust":
+        changed[name] = value.copy()
+        changed[name][:, 1, :, 2] = np.nan  # upper level, one bin
+    elif name == "rho_phy":
+        changed[name] = value.copy()
+        changed[name][:, 1, :] = np.nan
+    else:
+        changed[name] = _gap(value)
+    return changed
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "dust",
+        "rho_phy",
+        "dz8w",
+        "smois",
+        "dt",
+        "u10",
+        "v10",
+        "emis_dust",
+        "tot_edust",
+        "ustar",
+        "znt",
+        "snowh",
+        "erod",
+        "clay",
+        "sand",
+        "oro",
+    ],
+)
+def test_driver_warns_once_by_name_for_each_missing_input_and_not_twice(cell, name):
+    """The driver calls the flux function inside; a user must not see two warnings."""
+    inputs = _driver_test_inputs(cell)
+    changed = _driver_gap(inputs, name)
+    _, caught = _calls(afwa_dust_driver, **changed)
+    assert [str(w.message) for w in caught] == [f"missing values in: {name} (1 cell)"]
+    assert caught[0].category is AfwaInputWarning
+
+
+def test_driver_numbers_do_not_change_when_the_check_is_added(cell):
+    """The result of the driver with NaN inputs is what the calculation gives, bit for bit."""
+    inputs = _driver_test_inputs(cell)
+    changed = _driver_gap(inputs, "ustar")
+    result, _ = _calls(afwa_dust_driver, **changed)
+    with np.errstate(all="ignore"):
+        flux = afwa._dust_emission_afwa(**{**cell, "ustar": changed["ustar"]})
+    np.testing.assert_array_equal(result["flux"], flux)
+
+
+def test_driver_dustin_is_only_handed_back_so_a_missing_value_in_it_does_not_warn(cell):
+    inputs = _driver_test_inputs(cell)
+    _, caught = _calls(afwa_dust_driver, **{**inputs, "dustin": _gap(inputs["dustin"])})
+    assert caught == []
+
+
+def test_driver_counts_air_and_tracers_over_sea_because_the_diagnostics_use_them(cell):
+    inputs = _driver_test_inputs({**cell, "oro": np.array([[2.0]])})
+    changed = _driver_gap(inputs, "rho_phy")
+    _, caught = _calls(afwa_dust_driver, **changed)
+    assert [str(w.message) for w in caught] == ["missing values in: rho_phy (1 cell)"]
+    changed = _driver_gap(inputs, "ustar")
+    _, caught = _calls(afwa_dust_driver, **changed)
+    assert caught == []
+
+
+def test_driver_loft_inputs_count_on_snowy_cells_because_the_lofting_is_calculated_there(cell):
+    """Snow blocks the flux but not the lofting diagnostic, which reads u10 and ustar."""
+    snowy = {**cell, "snowh": np.array([[0.5]])}
+    inputs = _driver_test_inputs(snowy)
+    _, caught = _calls(afwa_dust_driver, **_driver_gap(inputs, "u10"))
+    assert [str(w.message) for w in caught] == ["missing values in: u10 (1 cell)"]
+    _, caught = _calls(afwa_dust_driver, **_driver_gap(inputs, "ustar"))
+    assert [str(w.message) for w in caught] == ["missing values in: ustar (1 cell)"]
+    # The flux function alone reads neither of them on a cell that the snow closes.
+    _, caught = _calls(dust_emission_afwa, **{**snowy, "ustar": _gap(snowy["ustar"])})
+    assert caught == []
+
+
+def test_driver_missing_chem_opt_is_an_error_because_it_selects_the_output(cell):
+    with pytest.raises(ValueError, match="chem_opt"):
+        afwa_dust_driver(**_driver_test_inputs(cell), chem_opt=np.nan)
+
+
+def test_driver_missing_option_switch_is_an_error(cell):
+    with pytest.raises(ValueError, match="dust_dsr"):
+        afwa_dust_driver(**_driver_test_inputs(cell), dust_dsr=np.nan)
+
+
+# ---------------------------------------------------------------------------
+# Settings check
+# ---------------------------------------------------------------------------
+def _sum_to_two(value):
+    return tuple(2.0 * np.asarray(value))
+
+
+EXTINCTION_TABLE = afwa.EXTINCTION
+
+# Every field has an entry. `limits`: (kind, bad value) pairs, kind "error" or "warn".
+# `good`: a value that is not the default and must give no warning. `why`: why a field has no
+# limit besides "finite number".
+AFWA_SETTING_RULES = {
+    "alpha": dict(limits=[("warn", -1.0), ("warn", np.inf)], good=2.0),
+    "gamma": dict(
+        limits=[("warn", np.inf)],
+        why="an exponent of the erodibility: negative values are meaningful",
+        good=0.5,
+    ),
+    "smtune": dict(limits=[("warn", -1.0)], good=0.5),
+    "ustune": dict(limits=[("warn", -1.0)], good=0.7),
+    "znt_max": dict(limits=[("error", 0.0), ("error", -0.2)], good=0.1),
+    "snow_max": dict(
+        why="a cutoff: 0 means no snow is allowed, below 0 closes every cell", good=0.0
+    ),
+    "nonerodible_soil": dict(
+        limits=[("error", (0, 16)), ("error", (20,)), ("error", (15.5,))], good=(15, 16)
+    ),
+    "reff_salt": dict(
+        limits=[("error", (-1e-6, *REFF_SALT[1:])), ("error", (1e-6,) * 3)],
+        good=tuple(REFF_SALT * 1.1),
+    ),
+    "den_salt": dict(
+        limits=[("error", (0.0, *DEN_SALT[1:])), ("error", (2650.0,) * 3)],
+        good=tuple(DEN_SALT * 1.1),
+    ),
+    "spoint": dict(
+        # The class sums of frac_salt must follow, so the good value carries its own frac_salt.
+        extra=dict(frac_salt=(0.5, 0.5, 0.25, 0.25, 0.25, 0.25, 0.333, 0.333, 0.333)),
+        limits=[
+            ("error", (0, 2, 2, 2, 2, 2, 3, 3, 3)),
+            ("error", (1, 2, 2, 2, 2, 2, 3, 3, 4)),
+            ("error", tuple(np.array(SPOINT, dtype=float))),
+        ],
+        good=(1, 1, 2, 2, 2, 2, 3, 3, 3),
+    ),
+    "frac_salt": dict(
+        limits=[
+            ("error", (-0.1, *FRAC_SALT[1:])),
+            ("warn", _sum_to_two(FRAC_SALT)),
+            ("error", (1.0,) * 4),
+        ],
+        good=(1.0, 0.1, 0.3, 0.2, 0.2, 0.2, 0.333, 0.333, 0.333),
+    ),
+    "distr_dust": dict(
+        limits=[
+            ("error", (-0.1074, *DISTR_DUST[1:])),
+            ("warn", _sum_to_two(DISTR_DUST)),
+            ("error", (1.0,)),
+        ],
+        good=(0.2, 0.2, 0.2, 0.2, 0.2),
+    ),
+    "porosity_table": dict(
+        limits=[("error", (*POROSITY_TABLE[:-1], 1.5)), ("error", (0.4,) * 5)],
+        good=tuple(POROSITY_TABLE * 0.9),
+    ),
+    "betamax": dict(limits=[("error", -1e-4)], good=4.0e-4),
+    "cmb": dict(limits=[("error", -1.0)], good=2.0),
+    "beta_clay": dict(why="a slope of the clay exponent: any sign works", good=10.0),
+    "beta_offset": dict(why="an offset of the clay exponent: any sign works", good=-5.0),
+    "veg_cutoff": dict(limits=[("error", 0.0), ("error", -5.0)], good=8.0),
+    "dry_ruc_scale": dict(limits=[("error", -0.1)], good=0.04),
+    "dry_ruc_clay": dict(why="a slope: any sign works", good=10.0),
+    "dry_ruc_offset": dict(why="an offset: any sign works", good=4.0),
+    "dry_ruc_power": dict(why="an exponent: any sign works", good=2.0),
+    "dry_noah_scale": dict(limits=[("error", -0.1)], good=0.08),
+    "dry_noah_clay": dict(why="a slope: any sign works", good=12.0),
+    "dry_noah_offset": dict(why="an offset: any sign works", good=3.5),
+    "dry_noah_power": dict(why="an exponent: any sign works", good=2.0),
+    "dry_base_quad": dict(why="a coefficient of the clay polynomial: any sign works", good=12.0),
+    "dry_base_linear": dict(why="a coefficient of the clay polynomial: any sign works", good=15.0),
+    "soil_dens_sand": dict(limits=[("error", 0.0), ("error", -2.65)], good=2.6),
+    "soil_dens_clay": dict(limits=[("error", 0.0), ("error", -2.5)], good=2.4),
+    "moist_scale": dict(limits=[("error", -1.21)], good=1.0),
+    "moist_power": dict(why="an exponent: any sign works", good=0.7),
+    "iw_scale": dict(limits=[("error", -0.001)], good=0.0014),
+    "iw_cohesion": dict(limits=[("error", -0.006)], good=0.005),
+    "iw_drag": dict(limits=[("error", 0.0), ("error", -1.9)], good=1.9),
+    "iw_size": dict(limits=[("error", -1331.0)], good=1300.0),
+    "iw_offset": dict(why="an offset: any sign works", good=0.4),
+    "iw_size_power": dict(why="an exponent: any sign works", good=1.5),
+    "iw_drag_power": dict(why="an exponent: any sign works", good=0.09),
+    "iw_diam_power": dict(why="an exponent: any sign works", good=2.4),
+    "surface_geometry": dict(limits=[("error", 0.0), ("error", -0.75)], good=1.5),
+    "loft_height": dict(limits=[("error", 0.0), ("error", -10.0)], good=20.0),
+    "extinction": dict(
+        limits=[("error", (-1e-6, *EXTINCTION_TABLE[1:])), ("error", (1e-6,) * 3)],
+        good=tuple(np.array(EXTINCTION_TABLE) * 1.1),
+    ),
+    "visibility_scale": dict(limits=[("error", -3.9)], good=4.0),
+}
+
+
+def test_every_setting_has_an_entry_in_the_limit_table():
+    """A new field without a rule must fail here, so no setting is left unchecked by accident."""
+    assert set(tunable_names(AfwaSettings)) == set(AFWA_SETTING_RULES)
+    for name, rule in AFWA_SETTING_RULES.items():
+        assert rule.get("limits") or rule.get("why"), f"{name}: give a limit or say why none"
+
+
+def test_default_settings_give_no_warning_and_no_error():
+    """The source tables do not all sum to 1 (sand is 0.999); the defaults must stay silent."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        AfwaSettings()
+
+
+@pytest.mark.parametrize("name", sorted(AFWA_SETTING_RULES))
+def test_a_good_value_that_is_not_the_default_gives_no_warning(name):
+    rule = AFWA_SETTING_RULES[name]
+    good = rule["good"]
+    assert not np.array_equal(good, getattr(AfwaSettings(), name))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        made = AfwaSettings(**{name: good, **rule.get("extra", {})})
+    assert np.array_equal(getattr(made, name), good)
+
+
+def _limit_cases():
+    for name, rule in AFWA_SETTING_RULES.items():
+        for index, (kind, value) in enumerate(rule.get("limits", [])):
+            yield pytest.param(name, kind, value, id=f"{name}-{kind}-{index}")
+
+
+@pytest.mark.parametrize("name,kind,value", list(_limit_cases()))
+def test_an_impossible_setting_is_refused_and_a_namelist_number_only_warns(name, kind, value):
+    """Constants fixed in the Fortran raise with name and value. Namelist numbers warn."""
+    if kind == "error":
+        with pytest.raises(ValueError, match=name):
+            AfwaSettings(**{name: value})
+    else:
+        with pytest.warns(AfwaInputWarning, match=name):
+            AfwaSettings(**{name: value})
+
+
+NUMBER_SETTINGS = [
+    name
+    for name in AFWA_SETTING_RULES
+    if np.ndim(getattr(AfwaSettings(), name)) == 0 and name != "nonerodible_soil"
+]
+
+
+@pytest.mark.parametrize("name", NUMBER_SETTINGS)
+def test_nan_in_any_numeric_setting_raises_because_no_result_follows_from_it(name):
+    with pytest.raises(ValueError, match=name):
+        AfwaSettings(**{name: np.nan})
+
+
+def test_a_namelist_number_follows_the_fortran_after_the_warning(cell):
+    """WRF calculates with any alpha, smtune or ustune: the Python must give the same numbers."""
+    base = dust_emission_afwa(**cell)
+    with pytest.warns(AfwaInputWarning, match="alpha"):
+        negative = AfwaSettings(alpha=-1.0)
+    assert (dust_emission_afwa(**cell, settings=negative) == 0.0).all()
+    with pytest.warns(AfwaInputWarning, match="smtune"):
+        negative = AfwaSettings(smtune=-1.0)
+    np.testing.assert_array_equal(
+        dust_emission_afwa(**cell, settings=negative),
+        dust_emission_afwa(**cell, settings=AfwaSettings(smtune=0.0)),
+    )
+    with pytest.warns(AfwaInputWarning, match="ustune"):
+        negative = AfwaSettings(ustune=-1.0)
+    assert (dust_emission_afwa(**cell, settings=negative) == 0.0).all()
+    assert base.sum() > 0
+
+
+def test_gamma_may_be_negative_because_it_is_an_exponent():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        AfwaSettings(gamma=-1.0)
+
+
+def test_distr_dust_that_does_not_sum_to_one_warns_and_still_scales_the_flux(cell):
+    """The flux is split by distr_dust, so a sum of 2 doubles it: the user must be told."""
+    with pytest.warns(AfwaInputWarning, match="sum to 2, not 1"):
+        doubled = AfwaSettings(distr_dust=_sum_to_two(DISTR_DUST))
+    np.testing.assert_allclose(
+        dust_emission_afwa(**cell, settings=doubled), 2.0 * dust_emission_afwa(**cell), rtol=1e-14
+    )
+
+
+def test_frac_salt_sum_is_checked_per_soil_class_with_the_source_sand_value_allowed():
+    with pytest.warns(AfwaInputWarning, match="soil class 3"):
+        AfwaSettings(frac_salt=(1.0, 0.2, 0.2, 0.2, 0.2, 0.2, 0.4, 0.4, 0.4))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        AfwaSettings(frac_salt=(1.0, 0.2, 0.2, 0.2, 0.2, 0.2, 0.3333, 0.3333, 0.3334))
+
+
+def test_spoint_zero_would_have_taken_the_last_soil_class_so_it_is_refused():
+    """The code subtracts 1, so 0 became index -1 (sand) without notice."""
+    with pytest.raises(ValueError, match="spoint"):
+        AfwaSettings(spoint=(0, 2, 2, 2, 2, 2, 3, 3, 3))
+
+
+def test_array_settings_work_per_cell_and_sea_cell_values_are_not_checked(cell):
+    """Sensitivity runs give one value per cell. A NaN on a water cell is never used."""
+    grid = _grid(cell, 3)
+    grid["oro"][2] = 2.0
+    alpha = np.array([[1.0], [2.0], [np.nan]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        settings = AfwaSettings(alpha=alpha)
+        flux = dust_emission_afwa(**grid, settings=settings)
+    base = dust_emission_afwa(**cell)
+    np.testing.assert_array_equal(flux[0], base[0])
+    np.testing.assert_allclose(flux[1], 2.0 * base[0], rtol=1e-14)
+    assert (flux[2] == 0).all()
+
+
+def test_array_setting_with_nan_on_a_land_cell_raises_at_the_call(cell):
+    grid = _grid(cell, 2)
+    settings = AfwaSettings(alpha=np.array([[1.0], [np.nan]]))
+    with pytest.raises(ValueError, match="alpha"):
+        dust_emission_afwa(**grid, settings=settings)
+    with pytest.raises(ValueError, match="alpha"):
+        afwa_dust_driver(**_driver_grid(cell, 2), settings=settings)
+
+
+def test_array_namelist_number_below_zero_on_land_warns_once_per_call(cell):
+    grid = _grid(cell, 2)
+    settings = AfwaSettings(ustune=np.array([[1.0], [-1.0]]))
+    flux, caught = _calls(dust_emission_afwa, **grid, settings=settings)
+    assert len(caught) == 1 and "ustune" in str(caught[0].message)
+    assert (flux[1] == 0).all()
+    _, caught = _calls(afwa_dust_driver, **_driver_grid(cell, 2), settings=settings)
+    assert len(caught) == 1
+
+
+def test_surface_geometry_cancels_in_the_area_fraction_so_only_zero_changes_anything(cell):
+    """The factor divides out of ds_rel; 0 would give 0/0, so it is refused instead."""
+    clay, sand = cell["clay"], cell["sand"]
+    np.testing.assert_allclose(
+        saltation_area_fraction(clay, sand, AfwaSettings(surface_geometry=1.5)),
+        saltation_area_fraction(clay, sand),
+        rtol=1e-14,
+    )
+    with pytest.raises(ValueError, match="surface_geometry"):
+        AfwaSettings(surface_geometry=0.0)
+
+
+def test_replace_checks_the_new_settings(cell):
+    """Sensitivity runs use dataclasses.replace; a bad value must not slip in that way."""
+    with pytest.raises(ValueError, match="cmb"):
+        replace(AfwaSettings(), cmb=-1.0)

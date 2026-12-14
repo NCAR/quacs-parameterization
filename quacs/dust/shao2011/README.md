@@ -61,6 +61,11 @@ These are the arguments of `uoc_dust_driver`, the WRF driver of the scheme. It t
 | `psd` | Soil particle size distributions, built by `initialize()` from embedded tables. Built inside if omitted. | - | dict | constant |
 | `settings` | Tunable source coefficients. See `tunable_names(Shao2011Settings)`. | - | - | constant |
 
+Missing values (NaN, infinite, or a WRF fill value of 1e30 or more) in an input give one `ShaoDustWarning` that names each input and its count of cells, for example `missing values in: ust (12 cells)`. A missing `sf_surface_physics` or `imod` is an error.
+The settings object checks its values when it is made: an impossible value raises `ValueError` that names the setting and the rule.
+Two things only warn: a negative `noah_drysmc` or `ruc_drysmc` (WRF reads these tables from `SOILPARM.TBL`), and a soil size weight sum that differs from the source sum (only the ratios of the weights matter).
+To mark water cells, set `erod` to 0 there: the scheme skips the cell, and the other inputs on it may hold fill values.
+
 ## Outputs
 
 Destination is one of: MPAS-A state, MICM rate parameter, diagnostic.
@@ -104,6 +109,10 @@ out = uoc_dust_driver(
 )
 F_p = out["emis_dust"] / dt  # kg m-2 s-1, shape (1, 1, 5)
 ```
+
+The size table `psd` depends on the settings `imax`, `jmax`, `dref`, `phi_up`, `phi_lo`, `dcut`, `dbin`, `soil_psd_m` and `soil_psd_f`, and it keeps them.
+After a change of one of these settings, call `initialize(settings=...)` again.
+A `psd` that was made with other settings raises `ValueError` that names the settings that differ.
 
 | Example | What it does |
 |---|---|

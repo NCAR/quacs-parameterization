@@ -6,6 +6,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+import quacs.dust.ginoux.ginoux as ginoux_module
 from quacs.dust.ginoux.ginoux import (
     CH_DUST,
     DEN_DUST,
@@ -15,7 +16,9 @@ from quacs.dust.ginoux.ginoux import (
     LAND,
     LAND_MAX,
     NDCLS,
+    POROSITY,
     REFF_DUST,
+    GinouxInputWarning,
     GinouxSettings,
     compute_gwet,
     dust_emission,
@@ -569,3 +572,381 @@ def test_initialize_valid(tmp_path):
     np.save(o_f, np.ones((6, 6)))
     erod, oro = initialize(str(e_f), str(o_f))
     assert erod.shape == (6, 6, NDCLS) and oro.shape == (6, 6)
+
+
+# ---------------------------------------------------------------------------
+# Missing inputs: one warning per call, no change of any number
+# ---------------------------------------------------------------------------
+def _calls(function, **kwargs):
+    """Result of `function` and the warnings of the scheme (UserWarning) that it gave."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = function(**kwargs)
+    return result, [w for w in caught if issubclass(w.category, UserWarning)]
+
+
+def _gap(value, fill=np.nan):
+    return np.full_like(np.asarray(value, dtype=float), fill)
+
+
+def _grid(cell, n):
+    """`n` copies of the cell along x, so a test can break one cell and keep the others."""
+    out = dict(cell)
+    for name in ("w10m", "u_t", "gwet", "oro", "erod"):
+        out[name] = np.repeat(np.asarray(cell[name]), n, axis=0).astype(float)
+    return out
+
+
+@pytest.mark.parametrize("name", ["w10m", "u_t", "gwet", "oro", "erod"])
+def test_a_missing_flux_input_warns_once_by_name_and_leaves_the_flux_unchanged(cell, name):
+    """A NaN input used to give a quiet wrong flux; the warning must name it, and only it."""
+    inputs = {**cell, name: _gap(cell[name])}
+    result, caught = _calls(dust_emission, **inputs)
+    assert [str(w.message) for w in caught] == [f"missing values in: {name} (1 cell)"]
+    assert caught[0].category is GinouxInputWarning
+    np.testing.assert_array_equal(result, ginoux_module._dust_emission(**inputs))
+
+
+@pytest.mark.parametrize("fill", [1.0e36, np.inf, -1.0e30])
+def test_fill_values_count_as_missing_because_host_files_use_1e36(cell, fill):
+    _, caught = _calls(dust_emission, **{**cell, "w10m": _gap(cell["w10m"], fill)})
+    assert [str(w.message) for w in caught] == ["missing values in: w10m (1 cell)"]
+
+
+def test_the_message_counts_cells_per_input_in_one_warning(cell):
+    inputs = _grid(cell, 4)
+    inputs["w10m"][:3] = np.nan
+    inputs["gwet"][2] = np.nan
+    _, caught = _calls(dust_emission, **inputs)
+    assert [str(w.message) for w in caught] == ["missing values in: w10m (3 cells), gwet (1 cell)"]
+
+
+def test_one_missing_value_gives_no_second_warning_from_the_old_range_checks(cell):
+    """Erodibility, saturation and wind used to warn 'outside' for NaN: one cause, one message."""
+    for name in ("erod", "gwet", "w10m"):
+        _, caught = _calls(dust_emission, **{**cell, name: _gap(cell[name])})
+        assert len(caught) == 1, name
+
+
+def test_missing_values_on_water_cells_do_not_warn_because_nothing_is_calculated_there(cell):
+    inputs = _grid(cell, 2)
+    inputs["oro"][1] = 2.0
+    for name in ("w10m", "u_t", "gwet", "erod"):
+        inputs[name][1] = np.nan
+    flux, caught = _calls(dust_emission, **inputs)
+    assert caught == []
+    assert flux[1].sum() == 0.0
+    np.testing.assert_array_equal(flux[0], dust_emission(**cell)[0])
+
+
+def test_a_missing_land_mask_counts_on_every_cell_because_it_decides_if_the_cell_is_land(cell):
+    inputs = _grid(cell, 2)
+    inputs["oro"][:] = np.nan
+    _, caught = _calls(dust_emission, **inputs)
+    assert [str(w.message) for w in caught] == ["missing values in: oro (2 cells)"]
+
+
+def test_a_gap_in_the_unused_sand_class_does_not_warn_because_ipoint_never_selects_it(cell):
+    erod = np.array(cell["erod"], dtype=float)
+    erod[..., 0] = np.nan
+    _, caught = _calls(dust_emission, **{**cell, "erod": erod})
+    assert caught == []
+    erod = np.array(cell["erod"], dtype=float)
+    erod[..., 1] = np.nan
+    _, caught = _calls(dust_emission, **{**cell, "erod": erod})
+    assert len(caught) == 1
+
+
+def test_a_gap_in_the_threshold_does_not_warn_on_wet_soil_because_the_wet_value_is_used(cell):
+    """Wet cells take the fixed wet threshold, so the dry threshold is not read there."""
+    wet = {**cell, "gwet": np.array([[0.6]]), "u_t": _gap(cell["u_t"])}
+    _, caught = _calls(dust_emission, **wet)
+    assert caught == []
+
+
+# --- driver ---
+def _driver_args(dz=15.0, **changes):
+    """One land cell. dz above 12 m takes the 10-m wind, below it the model wind."""
+    args = dict(
+        dust=np.full((1, 2, 1, 5), 10.0),
+        rho_phy=np.full((1, 2, 1), 1.2),
+        dz8w=np.full((1, 2, 1), dz),
+        dt=60.0,
+        u10=np.full((1, 1), 12.0),
+        v10=np.zeros((1, 1)),
+        u_phy=np.full((1, 2, 1), 12.0),
+        v_phy=np.zeros((1, 2, 1)),
+        smois=np.full((1, 1, 1), 0.034),
+        isltyp=np.array([[1]]),
+        oro=np.ones((1, 1)),
+        erod=np.full((1, 1, 3), 0.5),
+        emis_dust=np.zeros((1, 1, 5)),
+        dustin=np.zeros((1, 1, 5)),
+    )
+    args.update(changes)
+    return args
+
+
+def _gap_in(args, name):
+    changed = dict(args)
+    value = np.array(args[name], dtype=float) if np.ndim(args[name]) else float(args[name])
+    if name in ("dust", "rho_phy", "dz8w", "u_phy", "v_phy"):
+        value[:, 0] = np.nan  # level 1 is the one the driver reads
+        changed[name] = value
+    else:
+        changed[name] = _gap(value)
+    return changed
+
+
+@pytest.mark.parametrize(
+    "name,config",
+    [
+        ("dust", {}),
+        ("rho_phy", {}),
+        ("dz8w", {}),
+        ("dt", {}),
+        ("u10", {}),
+        ("v10", {}),
+        ("u_phy", dict(dz=10.0)),
+        ("v_phy", dict(dz=10.0)),
+        ("smois", {}),
+        ("oro", {}),
+        ("erod", {}),
+        ("emis_dust", {}),
+    ],
+)
+def test_driver_warns_once_by_name_for_each_missing_input_and_not_twice(name, config):
+    """The driver calls the flux function inside; a user must not see two warnings."""
+    args = _driver_args(**config)
+    _, caught = _calls(ginoux_dust_driver, **_gap_in(args, name))
+    assert [str(w.message) for w in caught] == [f"missing values in: {name} (1 cell)"]
+    assert caught[0].category is GinouxInputWarning
+
+
+@pytest.mark.parametrize(
+    "name,config",
+    [("u_phy", {}), ("v_phy", {}), ("u10", dict(dz=10.0)), ("v10", dict(dz=10.0))],
+)
+def test_driver_does_not_warn_for_the_wind_that_the_layer_thickness_does_not_select(name, config):
+    """dz8w picks the wind: the other pair is never read, so a gap there changes nothing."""
+    _, caught = _calls(ginoux_dust_driver, **_gap_in(_driver_args(**config), name))
+    assert caught == []
+
+
+def test_driver_counts_the_tracers_only_if_the_chemistry_option_reads_them():
+    """chem_opt 2 and 11 start from 1e-16, so the incoming tracers are not read."""
+    args = _driver_args(chem_opt=2)
+    _, caught = _calls(ginoux_dust_driver, **_gap_in(args, "dust"))
+    assert caught == []
+
+
+def test_driver_dustin_is_only_handed_back_so_a_missing_value_in_it_does_not_warn():
+    args = _driver_args()
+    _, caught = _calls(ginoux_dust_driver, **_gap_in(args, "dustin"))
+    assert caught == []
+
+
+def test_driver_numbers_do_not_change_when_the_check_is_added():
+    """The result with a NaN input is what the calculation gives, bit for bit."""
+    args = _driver_args(dz=10.0)
+    changed = _gap_in(args, "rho_phy")
+    with np.errstate(all="ignore"):
+        reference = ginoux_module._ginoux_dust_driver(**changed)
+    result, _ = _calls(ginoux_dust_driver, **changed)
+    for name in result:
+        np.testing.assert_array_equal(result[name], reference[name])
+
+
+def test_driver_missing_values_on_water_cells_do_not_warn():
+    args = _driver_args()
+    for name, value in list(args.items()):
+        if np.ndim(value) and name != "dustin":
+            args[name] = np.concatenate([value, value], axis=0).astype(float)
+    args["oro"][1] = 2.0
+    for name in ("rho_phy", "dz8w", "u10", "v10", "u_phy", "v_phy", "smois", "erod", "emis_dust"):
+        args[name][1] = np.nan
+    args["isltyp"] = np.array([[1], [999]])
+    args["dust"][1] = np.nan
+    args["dustin"] = np.concatenate([args["dustin"], args["dustin"]], axis=0)
+    result, caught = _calls(ginoux_dust_driver, **args)
+    assert caught == []
+    assert (result["flux"][1] == 0).all()
+
+
+def test_driver_missing_land_mask_warns_even_when_no_cell_is_land():
+    """With oro missing, every cell looks like sea and the driver returns at once."""
+    _, caught = _calls(ginoux_dust_driver, **_gap_in(_driver_args(), "oro"))
+    assert [str(w.message) for w in caught] == ["missing values in: oro (1 cell)"]
+
+
+def test_driver_missing_chem_opt_is_an_error_because_it_selects_the_output():
+    with pytest.raises(ValueError, match="chem_opt"):
+        ginoux_dust_driver(**_driver_args(), chem_opt=np.nan)
+
+
+# ---------------------------------------------------------------------------
+# Settings check
+# ---------------------------------------------------------------------------
+def _sum_to_two(value):
+    return tuple(2.0 * np.asarray(value))
+
+
+# Every field has an entry. `limits`: (kind, bad value) pairs, kind "error" or "warn".
+# `good`: a value that is not the default and must give no warning. `why`: why a field has no
+# limit besides "finite number".
+GINOUX_SETTING_RULES = {
+    "reff_dust": dict(
+        limits=[("error", (-1e-6, *REFF_DUST[1:])), ("error", (1e-6,) * 3)],
+        good=tuple(REFF_DUST * 1.1),
+    ),
+    "den_dust": dict(
+        limits=[("error", (0.0, *DEN_DUST[1:])), ("error", (2650.0,) * 3)],
+        good=tuple(DEN_DUST * 1.1),
+    ),
+    "frac_s": dict(
+        limits=[
+            ("error", (-0.1, *FRAC_S[1:])),
+            ("warn", _sum_to_two(FRAC_S)),
+            ("error", (0.55, 0.55)),
+        ],
+        good=(0.2, 0.2, 0.2, 0.25, 0.25),
+    ),
+    "ipoint": dict(
+        limits=[
+            ("error", (-1, 1, 1, 1, 1)),
+            ("error", (0, 1, 1, 1, 3)),
+            ("error", (2.0, 1.0, 1.0, 1.0, 1.0)),
+            ("error", (1, 1, 1)),
+        ],
+        good=(2, 2, 1, 1, 1),
+    ),
+    "porosity": dict(
+        limits=[
+            ("error", (0.0, *POROSITY[1:])),
+            ("error", (*POROSITY[:-1], 1.5)),
+            ("error", (0.4,) * 5),
+        ],
+        good=tuple(POROSITY * 0.9),
+    ),
+    "ch_dust": dict(
+        limits=[
+            ("error", np.full((5, 12), np.nan)),
+            ("error", np.ones(5)),
+            ("error", np.ones((3, 4))),
+        ],
+        why="a negative coefficient is allowed: the call warns and WRF cuts the product at 0",
+        good=0.5 * CH_DUST,
+    ),
+    "layer_cutoff": dict(limits=[("error", 0.0), ("error", -12.0)], good=18.0),
+    "wet_cutoff": dict(limits=[("error", 0.0), ("error", -0.5)], good=0.4),
+    "wet_threshold": dict(limits=[("error", 0.0), ("error", -100.0)], good=90.0),
+    "moisture_base": dict(why="an offset of the moisture factor: any sign works", good=1.3),
+    "moisture_log": dict(why="a slope of the moisture factor: any sign works", good=0.3),
+    "moisture_floor": dict(limits=[("error", 0.0), ("error", -1e-3)], good=2.0e-3),
+    "threshold_scale": dict(limits=[("error", -0.13)], good=0.14),
+    "threshold_cohesion": dict(limits=[("error", -6.0e-7)], good=7.0e-7),
+    "threshold_drag": dict(limits=[("error", 0.0), ("error", -1.9)], good=2.0),
+    "threshold_size": dict(limits=[("error", -1331.0)], good=1400.0),
+    "threshold_offset": dict(why="an offset: any sign works", good=0.4),
+    "threshold_size_power": dict(why="an exponent: any sign works", good=1.5),
+    "threshold_drag_power": dict(why="an exponent: any sign works", good=0.09),
+    "threshold_diameter_power": dict(why="an exponent: any sign works", good=2.4),
+}
+
+
+def test_every_setting_has_an_entry_in_the_limit_table():
+    """A new field without a rule must fail here, so no setting is left unchecked by accident."""
+    assert set(tunable_names(GinouxSettings)) == set(GINOUX_SETTING_RULES)
+    for name, rule in GINOUX_SETTING_RULES.items():
+        assert rule.get("limits") or rule.get("why"), f"{name}: give a limit or say why none"
+
+
+def test_default_settings_give_no_warning_and_no_error():
+    """The source frac_s sum to 1.1, not 1; the defaults must stay silent."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        GinouxSettings()
+
+
+@pytest.mark.parametrize("name", sorted(GINOUX_SETTING_RULES))
+def test_a_good_value_that_is_not_the_default_gives_no_warning(name):
+    good = GINOUX_SETTING_RULES[name]["good"]
+    assert not np.array_equal(good, getattr(GinouxSettings(), name))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        made = GinouxSettings(**{name: good})
+    assert np.array_equal(getattr(made, name), good)
+
+
+def _limit_cases():
+    for name, rule in GINOUX_SETTING_RULES.items():
+        for index, (kind, value) in enumerate(rule.get("limits", [])):
+            yield pytest.param(name, kind, value, id=f"{name}-{kind}-{index}")
+
+
+@pytest.mark.parametrize("name,kind,value", list(_limit_cases()))
+def test_an_impossible_setting_is_refused_and_a_fraction_sum_only_warns(name, kind, value):
+    if kind == "error":
+        with pytest.raises(ValueError, match=name):
+            GinouxSettings(**{name: value})
+    else:
+        with pytest.warns(GinouxInputWarning, match=name):
+            GinouxSettings(**{name: value})
+
+
+@pytest.mark.parametrize(
+    "name",
+    [n for n in GINOUX_SETTING_RULES if np.ndim(getattr(GinouxSettings(), n)) == 0],
+)
+def test_nan_in_any_numeric_setting_raises_because_no_result_follows_from_it(name):
+    with pytest.raises(ValueError, match=name):
+        GinouxSettings(**{name: np.nan})
+
+
+def test_frac_s_that_does_not_sum_to_its_source_total_warns_and_still_scales_the_flux(cell):
+    """The flux is the sum over bins weighted by frac_s, so a sum of 2.2 doubles it."""
+    with pytest.warns(GinouxInputWarning, match=r"sum to 2\.2, not 1\.1"):
+        doubled = GinouxSettings(frac_s=_sum_to_two(FRAC_S), ch_dust=CH_DUST.copy())
+    base = dust_emission(**{k: v for k, v in cell.items() if k != "settings"})
+    flux = dust_emission(**{**cell, "settings": doubled})
+    np.testing.assert_allclose(flux, 2.0 * base, rtol=1e-14)
+
+
+def test_ipoint_zero_is_the_sand_class_because_the_table_is_zero_based():
+    """The stored default is the Fortran (3,2,2,2,2) minus 1, so 0 is a valid class here."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        GinouxSettings(ipoint=(0, 1, 1, 1, 1))
+    with pytest.raises(ValueError, match="ipoint"):
+        GinouxSettings(ipoint=(-1, 1, 1, 1, 1))
+
+
+def test_per_cell_ch_dust_works_and_sea_cell_values_are_not_checked(cell):
+    grid = _grid(cell, 3)
+    grid["oro"][2] = 2.0
+    table = np.broadcast_to(CH_DUST, (3, 1, 5, 12)).copy()
+    table[2] = np.nan
+    table[1] = 2.0 * CH_DUST
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        settings = GinouxSettings(ch_dust=table)
+        flux = dust_emission(**{**grid, "settings": settings})
+    base = dust_emission(**{k: v for k, v in cell.items() if k != "settings"})
+    np.testing.assert_array_equal(flux[0], base[0])
+    np.testing.assert_allclose(flux[1], 2.0 * base[0], rtol=1e-14)
+    assert (flux[2] == 0).all()
+
+
+def test_per_cell_ch_dust_with_nan_on_a_land_cell_raises_at_the_call(cell):
+    grid = _grid(cell, 2)
+    table = np.broadcast_to(CH_DUST, (2, 1, 5, 12)).copy()
+    table[1] = np.nan
+    settings = GinouxSettings(ch_dust=table)
+    with pytest.raises(ValueError, match="ch_dust"):
+        dust_emission(**{**grid, "settings": settings})
+
+
+def test_replace_checks_the_new_settings():
+    """Sensitivity runs use dataclasses.replace; a bad value must not slip in that way."""
+    with pytest.raises(ValueError, match="wet_threshold"):
+        replace(GinouxSettings(), wet_threshold=0.0)

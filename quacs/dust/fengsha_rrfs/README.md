@@ -68,6 +68,10 @@ These are the arguments of `fengsha_rrfs_driver`, the port of the Fortran dust d
 | `dust` | Initial dust tracers | ug kg-1 | `(x, y, 5)` | MPAS-A |
 | `settings` | Tunable source coefficients. See `tunable_names(RrfsSettings)`. | - | - | constant |
 
+Missing values (NaN, infinite, or a fill value of 1e30 or more) give one `FengshaRRFSWarning` that names each input and its count of cells, for example `missing values in: ustar (12 cells), znt (1 cell)`. A missing `month` stops with `ValueError`.
+The settings are checked when an `RrfsSettings` is made. A constant that the Fortran fixes raises `ValueError` with the field, the value and the rule, for example `ratio_cutoff = 0.0: must be positive`. A namelist number that the Fortran runs with anyway (`gamma`, `dry_factor`, `moist_corr` below 0, `moist_opt` other than 1 or 2), or `remap_fine` plus `remap_coarse` not adding to 1, gives a `FengshaRRFSWarning` instead.
+Mark water cells with `xland` 2 (`land` 2 in `rrfs_dust_step`): the flux there is 0 and a gap in their other inputs gives no warning, but the tracers `dust` and `coarse_pm` count on every cell.
+
 ## Outputs
 
 Destination is one of: MPAS-A state, MICM rate parameter, diagnostic.

@@ -90,6 +90,7 @@ LAND = 1.0  # oro / xland value identifying land (xland < 1.5 in WRF)
 # Bin and scheme parameters -- source: phys/module_data_gocart_dust.F
 # ---------------------------------------------------------------------------
 NDCLS = 3  # erodibility classes: 0=Sand, 1=Silt, 2=Clay  (L2: ndcls=3)
+NDUST = 5  # dust bins (L2: ndust=5)
 
 # Effective particle radius per bin [m]            (L19: reff_dust)
 REFF_DUST = np.array([0.73, 1.4, 2.4, 4.5, 8.0]) * 1.0e-6  # [m]
@@ -147,12 +148,151 @@ POROSITY = np.array(
     ]
 )
 
+NSOIL = len(POROSITY)  # USGS soil types 1 to 19
 LAYER_CUTOFF = 12.0
 WET_CUTOFF, WET_THRESHOLD = 0.5, 100.0
 MOISTURE_BASE, MOISTURE_LOG, MOISTURE_FLOOR = 1.2, 0.2, 1.0e-3
 THRESHOLD_SCALE, THRESHOLD_COHESION, THRESHOLD_DRAG = 0.13, 6.0e-7, 1.928
 THRESHOLD_SIZE, THRESHOLD_OFFSET = 1331.0, 0.38
 THRESHOLD_SIZE_POWER, THRESHOLD_DRAG_POWER, THRESHOLD_DIAMETER_POWER = 1.56, 0.092, 2.5
+
+
+# ---------------------------------------------------------------------------
+# Settings check. Run when a settings object is made (also by dataclasses.replace).
+# ---------------------------------------------------------------------------
+# Rule of each setting, read from the formula that uses it:
+#   any        finite number; no other limit (an offset, slope or exponent can be negative)
+#   nonneg     0 or more: a scale factor on the flux or the threshold (0 turns the part off)
+#   positive   above 0: a size, density, divisor, logarithm argument, or a cutoff or threshold
+#              that 0 would turn into "every cell is wet" or "no cell is thin"
+#   table      a list or table, checked with `_TABLE_RULES`
+#   ch_dust    finite, shape [5, 12] or [x, y, 5, 12]. A negative value is allowed and warns at
+#              the call (the WRF product is cut at 0 after the sum).
+_RULES = {
+    "reff_dust": "table",
+    "den_dust": "table",
+    "frac_s": "table",
+    "ipoint": "table",
+    "porosity": "table",
+    "ch_dust": "ch_dust",
+    "layer_cutoff": "positive",
+    "wet_cutoff": "positive",
+    "wet_threshold": "positive",
+    "moisture_base": "any",
+    "moisture_log": "any",
+    "moisture_floor": "positive",
+    "threshold_scale": "nonneg",
+    "threshold_cohesion": "nonneg",
+    "threshold_drag": "positive",
+    "threshold_size": "nonneg",
+    "threshold_offset": "any",
+    "threshold_size_power": "any",
+    "threshold_drag_power": "any",
+    "threshold_diameter_power": "any",
+}
+_RULE_TEXT = {
+    "any": "must be a finite number",
+    "nonneg": "must not be negative",
+    "positive": "must be positive",
+    "porosity": "must be above 0 and at most 1",
+    "class": f"must be a whole number from 0 to {NDCLS - 1} (0 sand, 1 silt, 2 clay)",
+}
+# Tables: name -> (length, rule of each value).
+_TABLE_RULES = {
+    "reff_dust": (NDUST, "positive"),
+    "den_dust": (NDUST, "positive"),
+    "frac_s": (NDUST, "nonneg"),
+    "ipoint": (NDUST, "class"),
+    "porosity": (NSOIL, "porosity"),
+}
+FRACTION_SUM_TOLERANCE = 1.0e-6
+FRAC_S_TOTAL = 1.1  # the source frac_s sum to 1.1, not 1 (data.F:21)
+
+
+def _as_numbers(name, value):
+    try:
+        return np.asarray(value, dtype=float)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} = {value!r}: must be a number") from None
+
+
+def _holds(a, rule):
+    """True where each value of `a` obeys `rule`."""
+    if rule == "any":
+        return True
+    if rule == "nonneg":
+        return np.all(a >= 0.0)
+    if rule == "positive":
+        return np.all(a > 0.0)
+    if rule == "porosity":
+        return np.all((a > 0.0) & (a <= 1.0))
+    return np.all(a == np.floor(a)) and np.all((a >= 0.0) & (a < NDCLS))  # "class"
+
+
+def _check_number(name, value, rule, each=False):
+    """Raise ValueError unless every element of `value` obeys `rule`."""
+    a = _as_numbers(name, value)
+    if not np.all(np.isfinite(a)):
+        raise ValueError(f"{name} = {value!r}: must be finite (not NaN or infinite)")
+    if not _holds(a, rule):
+        raise ValueError(
+            f"{name} = {value!r}: " + ("each value " if each else "") + _RULE_TEXT[rule]
+        )
+    return a
+
+
+def _check_table(name, value, length, rule):
+    a = _as_numbers(name, value)
+    if a.ndim != 1 or a.size != length:
+        raise ValueError(f"{name} = {value!r}: must be a list of {length} numbers")
+    if name == "ipoint" and np.asarray(value).dtype.kind not in "iu":
+        raise ValueError(f"{name} = {value!r}: must be whole numbers of integer type")
+    return _check_number(name, value, rule, each=True)
+
+
+def _check_ch_dust(value):
+    """Shape and finiteness of `ch_dust`. A table of one value per cell is checked on land."""
+    a = _as_numbers("ch_dust", value)
+    if a.ndim not in (2, 4) or a.shape[-2:] != (NDUST, 12):
+        raise ValueError(f"ch_dust = {value!r}: must have shape [{NDUST},12] or [x,y,{NDUST},12]")
+    if a.ndim == 2 and not np.all(np.isfinite(a)):
+        raise ValueError(f"ch_dust = {value!r}: must be finite (not NaN or infinite)")
+
+
+def _check_settings(s):
+    """Raise ValueError for a setting that cannot give a meaningful result (see `_RULES`).
+
+    Source fractions that do not sum to their source total give a warning. A `ch_dust` with one
+    table per cell has values on sea cells that are not used, so `_check_cell_settings` checks it
+    on the land cells at each call.
+    """
+    for name, rule in _RULES.items():
+        value = getattr(s, name)
+        if rule == "table":
+            length, each = _TABLE_RULES[name]
+            _check_table(name, value, length, each)
+        elif rule == "ch_dust":
+            _check_ch_dust(value)
+        else:
+            _check_number(name, value, rule)
+    total = float(np.sum(np.asarray(s.frac_s, dtype=float)))
+    if abs(total - FRAC_S_TOTAL) > FRACTION_SUM_TOLERANCE:
+        warnings.warn(
+            f"frac_s = {s.frac_s!r} sum to {total:g}, not {FRAC_S_TOTAL:g}",
+            GinouxInputWarning,
+            stacklevel=4,
+        )
+
+
+def _check_cell_settings(settings, oro):
+    """Check a `ch_dust` of one table per cell on the land cells (`oro < LAND_MAX`)."""
+    if settings is None:
+        return
+    table = np.asarray(settings.ch_dust, dtype=float)
+    if table.ndim == 4:
+        land = np.asarray(oro) < LAND_MAX
+        if table.shape[:2] == land.shape and not np.all(np.isfinite(table[land])):
+            raise ValueError("ch_dust must be finite on land cells (not NaN or infinite)")
 
 
 @dataclass(frozen=True)
@@ -245,10 +385,61 @@ class GinouxSettings:
                 value = value.copy()
                 value.setflags(write=False)
                 object.__setattr__(self, name, value)
+        _check_settings(self)
 
 
 def tunable_names(settings_class):
     return tuple(item.name for item in fields(settings_class))
+
+
+class GinouxInputWarning(UserWarning):
+    """Missing input, or source fractions that do not sum to their source total."""
+
+
+MISSING_LIMIT = 1.0e30  # a value of this size or more is a fill value (CESM uses 1e36)
+
+
+def _is_missing(x):
+    """True where a value is NaN, infinite or a fill value (absolute value 1e30 or more)."""
+    try:
+        a = np.asarray(x, dtype=float)
+    except (TypeError, ValueError):
+        return np.zeros(np.shape(x), dtype=bool)
+    with np.errstate(invalid="ignore"):
+        return ~np.isfinite(a) | (np.abs(a) >= MISSING_LIMIT)
+
+
+def _flag(missing):
+    """Array of NaN where `missing` is True, else 0. Lets `_warn_missing` count a reduced mask."""
+    return np.where(missing, np.nan, 0.0)
+
+
+def _warn_missing(entries, stacklevel=3):
+    """One `GinouxInputWarning` that names each input with missing values.
+
+    `entries` is a list of `(name, values, cells)`. A value counts only on the cells where the
+    calculation uses it. An entry whose values are None is skipped.
+    """
+    found = []
+    for name, values, cells in entries:
+        if values is None:
+            continue
+        count = int(np.count_nonzero(_is_missing(values) & cells))
+        if count:
+            found.append(f"{name} ({count} {'cell' if count == 1 else 'cells'})")
+    if found:
+        warnings.warn(
+            "missing values in: " + ", ".join(found), GinouxInputWarning, stacklevel=stacklevel
+        )
+
+
+def _check_switches(**switches):
+    """Raise ValueError for a missing option switch: it selects an output."""
+    for name, value in switches.items():
+        if np.ndim(value) != 0 or np.any(_is_missing(value)):
+            raise ValueError(
+                f"{name} = {value!r}: an option switch must be one number, not missing"
+            )
 
 
 def compute_gwet(smois_top, isltyp, settings=None):
@@ -356,15 +547,8 @@ def initialize(erod_file, oro_file, ndcls=NDCLS):
 # Core parameterization: called at every model time step
 # Source: chem/module_gocart_dust.F, subroutine source_du.
 # ---------------------------------------------------------------------------
-def dust_emission(w10m, u_t, gwet, oro, erod, month=1, settings=None):
-    """
-    Return source_du flux rate [kg m-2 s-1] on land; bems equals flux * dt.
-
-    ch_dust has shape [5,12], indexed by bin and month; [x,y,5,12] allows
-    paper samples to vary C by cell. WRF selects the run's start_month once
-    and uses that column at every time step. frac_s and ipoint are the fixed
-    WRF constants FRAC_S and IPOINT (data module L20-21), not inputs.
-    """
+def _dust_emission(w10m, u_t, gwet, oro, erod, month=1, settings=None):
+    """`dust_emission` without the check for missing values."""
     settings = GinouxSettings() if settings is None else settings
     ch_dust = settings.ch_dust
     shape = np.shape(oro)
@@ -383,9 +567,10 @@ def dust_emission(w10m, u_t, gwet, oro, erod, month=1, settings=None):
         return flux
     wet = np.asarray(gwet)[land]
     erosion = np.asarray(erod)[land]
-    if np.any((erosion < 0) | (erosion > 1) | ~np.isfinite(erosion)):
+    # A missing value is not out of range: its own warning names it.
+    if np.any(((erosion < 0) | (erosion > 1)) & ~_is_missing(erosion)):
         warnings.warn("[dust_ginoux] land erod outside [0,1]", UserWarning)
-    if np.any((wet < 0) | (wet > 1) | ~np.isfinite(wet)):
+    if np.any(((wet < 0) | (wet > 1)) & ~_is_missing(wet)):
         warnings.warn("[dust_ginoux] land gwet outside [0,1]", UserWarning)
     # fmax, not maximum: gfortran MAX(0, NaN) returns 0 (F L193), fmax gives the non-NaN argument.
     threshold = np.where(
@@ -403,10 +588,10 @@ def dust_emission(w10m, u_t, gwet, oro, erod, month=1, settings=None):
     wind = np.asarray(w10m)[land, None]
     table = np.asarray(ch_dust)
     coefficient = table[:, month - 1] if table.ndim == 2 else table[land][:, :, month - 1]
-    if np.any((coefficient < 0) | ~np.isfinite(coefficient)):
-        warnings.warn("[dust_ginoux] land ch_dust is negative or nonfinite", UserWarning)
-    if np.any((wind < 0) | ~np.isfinite(wind)):
-        warnings.warn("[dust_ginoux] land wind is negative or nonfinite", UserWarning)
+    if np.any(coefficient < 0):
+        warnings.warn("[dust_ginoux] land ch_dust is negative", UserWarning)
+    if np.any((wind < 0) & ~_is_missing(wind)):
+        warnings.warn("[dust_ginoux] land wind is negative", UserWarning)
     raw = (
         coefficient
         * np.asarray(settings.frac_s)
@@ -416,6 +601,115 @@ def dust_emission(w10m, u_t, gwet, oro, erod, month=1, settings=None):
     )
     flux[land] = np.maximum(raw, 0.0)
     return flux
+
+
+def _flux_missing_entries(w10m, u_t, gwet, oro, erod, settings):
+    """The `_warn_missing` entries of the flux inputs, and the map of the cells that are land.
+
+    Land is every cell that is not water, so a cell with a missing `oro` counts. `u_t` is used
+    where the soil is dry (`gwet` below `wet_cutoff`) or `gwet` is missing, and `erod` only in the
+    classes that `ipoint` selects.
+    """
+    with np.errstate(invalid="ignore"):
+        land = ~(~_is_missing(oro) & (np.asarray(oro) >= LAND_MAX))
+        dry = (np.asarray(gwet) < settings.wet_cutoff) | _is_missing(gwet)
+    classes = np.unique(np.asarray(settings.ipoint, dtype=int))
+    erod_gaps = np.any(_is_missing(erod)[..., classes], axis=-1)
+    u_t_gaps = np.any(_is_missing(u_t), axis=-1)
+    entries = [
+        ("w10m", w10m, land),
+        ("u_t", _flag(u_t_gaps), land & dry),
+        ("gwet", gwet, land),
+        ("oro", oro, land),
+        ("erod", _flag(erod_gaps), land),
+    ]
+    return entries, land
+
+
+def dust_emission(w10m, u_t, gwet, oro, erod, month=1, settings=None):
+    """
+    Return source_du flux rate [kg m-2 s-1] on land; bems equals flux * dt.
+
+    ch_dust has shape [5,12], indexed by bin and month; [x,y,5,12] allows
+    paper samples to vary C by cell. WRF selects the run's start_month once
+    and uses that column at every time step. frac_s and ipoint are the fixed
+    WRF constants FRAC_S and IPOINT (data module L20-21), not inputs.
+
+    Missing values (NaN, infinite or 1e30 or more) give one `GinouxInputWarning` that names each
+    input and its count of cells. Only land cells count; a missing `oro` counts too. `u_t` counts
+    where the soil is dry, and `erod` in the classes that `ipoint` selects. The calculation does
+    not change.
+    """
+    _check_cell_settings(settings, oro)
+    result = _dust_emission(w10m, u_t, gwet, oro, erod, month, settings)
+    entries, _ = _flux_missing_entries(
+        w10m, u_t, gwet, oro, erod, GinouxSettings() if settings is None else settings
+    )
+    _warn_missing(entries)
+    return result
+
+
+def _ginoux_dust_driver(
+    dust,
+    rho_phy,
+    dz8w,
+    dt,
+    u10,
+    v10,
+    u_phy,
+    v_phy,
+    smois,
+    isltyp,
+    oro,
+    erod,
+    emis_dust,
+    dustin,
+    chem_opt=0,
+    month=1,
+    settings=None,
+):
+    """`ginoux_dust_driver` without the check for missing values."""
+    settings = GinouxSettings() if settings is None else settings
+    land = np.asarray(oro) < LAND_MAX
+    updated = np.array(dust, dtype=float, copy=True)
+    emitted = np.array(emis_dust, dtype=float, copy=True)
+    incoming = np.array(dustin, dtype=float, copy=True)
+    flux = np.zeros((*np.shape(oro), 5))
+    if not land.any():
+        return dict(flux=flux, dust=updated, emis_dust=emitted, dustin=incoming)
+    soil = np.asarray(isltyp)[land]
+    if np.any((soil < 1) | (soil > 19) | (soil != np.floor(soil))):
+        raise ValueError("[dust_ginoux] land isltyp must be integer 1..19")
+    wind = np.sqrt(np.asarray(u10)[land] ** 2 + np.asarray(v10)[land] ** 2)
+    thin = np.asarray(dz8w)[:, 0, :][land] < settings.layer_cutoff
+    model_wind = np.sqrt(
+        np.asarray(u_phy)[:, 0, :][land] ** 2 + np.asarray(v_phy)[:, 0, :][land] ** 2
+    )
+    wind = np.where(thin, model_wind, wind)
+    wet = np.asarray(smois)[:, 0, :][land] / np.asarray(settings.porosity)[soil.astype(int) - 1]
+    density = np.asarray(rho_phy)[:, 0, :][land]
+    threshold = threshold_velocity(
+        settings.reff_dust, settings.den_dust, density[:, None], settings
+    )
+    flux[land] = _dust_emission(
+        wind[:, None],
+        threshold,
+        wet[:, None],
+        np.ones((len(wind), 1)),
+        np.asarray(erod)[land, None, :],
+        month=month,
+        settings=settings,
+    )[:, 0, :]
+    mass = flux[land] * dt
+    current = updated[:, 0, :, :]
+    start = np.full_like(current[land], 1e-16) if chem_opt in (2, 11) else current[land]
+    final = start + mass / np.asarray(dz8w)[:, 0, :][land, None] / density[:, None] * 1e9
+    if chem_opt in (2, 11):
+        incoming[land] = final
+    else:
+        current[land] = final
+    emitted[land] += mass
+    return dict(flux=flux, dust=updated, emis_dust=emitted, dustin=incoming)
 
 
 def ginoux_dust_driver(
@@ -443,48 +737,84 @@ def ginoux_dust_driver(
     [x,level,y], smois [x,soil,y], surface fields [x,y]. Return flux in
     kg m-2 s-1 and updated dust, emis_dust and dustin. WRF selects the run's
     start month. Sea cells retain their starting values.
+
+    Missing values (NaN, infinite or 1e30 or more) give one `GinouxInputWarning` that names each
+    input and its count of cells. Only land cells count (a missing `oro` counts too), on the
+    level 1 and soil layer 1 that the driver reads. `u10` and `v10` count where the layer is
+    thick (the driver then uses them), `u_phy` and `v_phy` where it is thin, and `dust` only if
+    `chem_opt` is not 2 or 11. `dustin` is only handed back or overwritten, so it does not
+    count. A missing `chem_opt` raises `ValueError`. The calculation does not change.
     """
-    settings = GinouxSettings() if settings is None else settings
-    land = np.asarray(oro) < LAND_MAX
-    updated = np.array(dust, dtype=float, copy=True)
-    emitted = np.array(emis_dust, dtype=float, copy=True)
-    incoming = np.array(dustin, dtype=float, copy=True)
-    flux = np.zeros((*np.shape(oro), 5))
-    if not land.any():
-        return dict(flux=flux, dust=updated, emis_dust=emitted, dustin=incoming)
-    soil = np.asarray(isltyp)[land]
-    if np.any((soil < 1) | (soil > 19) | (soil != np.floor(soil))):
-        raise ValueError("[dust_ginoux] land isltyp must be integer 1..19")
-    wind = np.sqrt(np.asarray(u10)[land] ** 2 + np.asarray(v10)[land] ** 2)
-    thin = np.asarray(dz8w)[:, 0, :][land] < settings.layer_cutoff
-    model_wind = np.sqrt(
-        np.asarray(u_phy)[:, 0, :][land] ** 2 + np.asarray(v_phy)[:, 0, :][land] ** 2
+    _check_switches(chem_opt=chem_opt)
+    _check_cell_settings(settings, oro)
+    result = _ginoux_dust_driver(
+        dust,
+        rho_phy,
+        dz8w,
+        dt,
+        u10,
+        v10,
+        u_phy,
+        v_phy,
+        smois,
+        isltyp,
+        oro,
+        erod,
+        emis_dust,
+        dustin,
+        chem_opt,
+        month,
+        settings,
     )
-    wind = np.where(thin, model_wind, wind)
-    wet = np.asarray(smois)[:, 0, :][land] / np.asarray(settings.porosity)[soil.astype(int) - 1]
-    density = np.asarray(rho_phy)[:, 0, :][land]
-    threshold = threshold_velocity(
-        settings.reff_dust, settings.den_dust, density[:, None], settings
+    entries = _driver_missing_entries(
+        dust,
+        rho_phy,
+        dz8w,
+        dt,
+        u10,
+        v10,
+        u_phy,
+        v_phy,
+        smois,
+        isltyp,
+        oro,
+        erod,
+        emis_dust,
+        GinouxSettings() if settings is None else settings,
     )
-    flux[land] = dust_emission(
-        wind[:, None],
-        threshold,
-        wet[:, None],
-        np.ones((len(wind), 1)),
-        np.asarray(erod)[land, None, :],
-        month=month,
-        settings=settings,
-    )[:, 0, :]
-    mass = flux[land] * dt
-    current = updated[:, 0, :, :]
-    start = np.full_like(current[land], 1e-16) if chem_opt in (2, 11) else current[land]
-    final = start + mass / np.asarray(dz8w)[:, 0, :][land, None] / density[:, None] * 1e9
-    if chem_opt in (2, 11):
-        incoming[land] = final
-    else:
-        current[land] = final
-    emitted[land] += mass
-    return dict(flux=flux, dust=updated, emis_dust=emitted, dustin=incoming)
+    _warn_missing([item for item in entries if chem_opt not in (2, 11) or item[0] != "dust"])
+    return result
+
+
+def _driver_missing_entries(
+    dust, rho_phy, dz8w, dt, u10, v10, u_phy, v_phy, smois, isltyp, oro, erod, emis_dust, s
+):
+    """The `_warn_missing` entries of the driver (see `ginoux_dust_driver`)."""
+    with np.errstate(invalid="ignore"):
+        land = ~(~_is_missing(oro) & (np.asarray(oro) >= LAND_MAX))
+        dz = np.asarray(dz8w)[:, 0, :]
+        thin = dz < s.layer_cutoff
+        dz_gaps = _is_missing(dz)
+    classes = np.unique(np.asarray(s.ipoint, dtype=int))
+
+    def level1(a):
+        return np.asarray(a)[:, 0, :]
+
+    return [
+        ("dust", _flag(np.any(_is_missing(level1(dust)), axis=-1)), land),
+        ("rho_phy", level1(rho_phy), land),
+        ("dz8w", dz, land),
+        ("dt", dt, land),
+        ("u10", u10, land & (~thin | dz_gaps)),
+        ("v10", v10, land & (~thin | dz_gaps)),
+        ("u_phy", level1(u_phy), land & (thin | dz_gaps)),
+        ("v_phy", level1(v_phy), land & (thin | dz_gaps)),
+        ("smois", level1(smois), land),
+        ("isltyp", isltyp, land),
+        ("oro", oro, land),
+        ("erod", _flag(np.any(_is_missing(erod)[..., classes], axis=-1)), land),
+        ("emis_dust", _flag(np.any(_is_missing(emis_dust), axis=-1)), land),
+    ]
 
 
 # ===========================================================================

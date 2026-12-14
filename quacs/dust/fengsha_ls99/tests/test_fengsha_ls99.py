@@ -1,6 +1,7 @@
 """Tests for quacs.dust.fengsha_ls99."""
 
 import re
+import warnings
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from quacs.dust.fengsha_ls99.fengsha_ls99 import (
     A_THRESH,
     B_THRESH,
     CFAC,
+    DGV,
     DP,
     DUST_DENS_CMAQ,
     FRACMJ,
@@ -921,3 +923,620 @@ def test_default_driver_splits_each_mode_into_the_28_source_species():
     assert rates[0, si] == fine * 0.19425
     assert rates[1, soil] == coarse * 0.95358
     assert rates[0, soil] == 0 and rates[1, si] == 0
+
+
+# ============================================================================
+# Missing input warning
+# ============================================================================
+# Why it matters: a missing soim_vol, snocov, rn, rc, vegfrac, luf or lwmask gave a flux of 0, a
+# missing clay, csand or fmsand (PX texture) gave 0, and a missing soil_type or jdate gave a bare
+# Python error, also for a soil type on a water cell. Nothing told the user which input was bad.
+NAN = np.nan
+
+
+def our_warnings(func, *args, **kwargs):
+    """Result of the call and the text of every DustInputWarning it gave."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = func(*args, **kwargs)
+    return result, [str(w.message) for w in caught if issubclass(w.category, DustInputWarning)]
+
+
+def driver_case(**changes):
+    """Arguments of `fengsha_dust_driver` for one emitting land cell, default settings."""
+    with warnings.catch_warnings():  # the toy species table of _port_case does not add to 1
+        warnings.simplefilter("ignore", DustInputWarning)
+        case = _port_case()
+    del case["settings"]
+    return {**case, **changes}
+
+
+def direct_case(**changes):
+    """Arguments of `dust_emission` for one emitting land cell, default settings."""
+    luf = np.zeros((1, 1, 4))
+    luf[0, 0, 1] = 80.0  # percent of the barren column of usgs24
+    case = dict(
+        u10m=np.array([[15.0]]),
+        soim_vol=np.array([[0.02]]),
+        dens=np.array([[1.2]]),
+        snocov=np.array([[0.0]]),
+        rn=np.array([[0.0]]),
+        rc=np.array([[0.0]]),
+        vegfrac=np.array([[0.05]]),
+        soil_type=np.array([[1.0]]),
+        luf=luf,
+        jday=100,
+        lwmask=np.array([[1.0]]),
+        layer_height=np.array([[10.0]]),
+        rjacm=np.array([[1.0]]),
+    )
+    return {**case, **changes}
+
+
+def gap(array, value=NAN, index=Ellipsis):
+    """Copy of `array` with `value` at `index`."""
+    out = np.array(array, dtype=float)
+    out[index] = value
+    return out
+
+
+def driver_gap(name, value=NAN):
+    """Driver arguments with `value` in the part of the input `name` that the driver reads."""
+    case = driver_case()
+    if name == "dens":
+        case["dens"] = gap(case["dens"], value, (0, 0, 0))  # the first level is the one read
+    elif name == "luf":
+        case["luf"] = gap(case["luf"], value, (0, 0, 18))  # the barren column of usgs24
+    elif name == "jdate":
+        case["jdate"] = value
+    elif name == "sync_seconds":
+        case["sync_seconds"] = value
+    elif name == "diagnostic_totals":
+        ndiag = fengsha_dust_driver(**case)["diagnostics"].shape[-1]
+        case["diagnostic_totals"] = gap(np.zeros((1, 1, ndiag)), value, (0, 0, 1))
+        case["sync_seconds"] = 30.0
+    elif name in ("clay", "csand", "fmsand"):
+        case.update(clay=np.array([[0.1]]), csand=np.array([[0.3]]), fmsand=np.array([[0.3]]))
+        case[name] = gap(case[name], value)
+    else:
+        case[name] = gap(case[name], value)
+    return case
+
+
+def sums(result):
+    """Flux sums that the gap can change: layer flux, surface rate and the diagnostic totals."""
+    return [
+        np.sum(result["dust_em"]),
+        np.sum(result["surface_rate"]),
+        np.sum(result["diagnostic_totals"]),
+    ]
+
+
+# Old numbers: [layer flux, surface rate, diagnostic totals] summed, of the calls before the check
+# was added, with one input NaN on the one emitting cell. NAN = the gap reached the result,
+# 0.0 flux = the gap closed the cell or left no cover.
+_F = [0.00030192938627473164, 0.015096469313736583, 74037221.22953677]
+DRIVER_OLD = {
+    "u10m": [NAN, NAN, NAN],
+    "soim_vol": [0.0, 0.0, NAN],
+    "dens": [NAN, NAN, NAN],
+    "snocov": [0.0, 0.0, 0.1],
+    "rn": [0.0, 0.0, 0.1],
+    "rc": [0.0, 0.0, 0.1],
+    "vegfrac": [0.0, 0.0, NAN],
+    "luf": [0.0, 0.0, NAN],
+    "lwmask": [0.0, 0.0, 0.1],
+    "layer_height": [NAN, NAN, NAN],
+    "jacobm": [NAN, NAN, NAN],
+    "wmax_last": _F,  # an emitting cell recomputes wmax, so the saved value is not used there
+    "sd_ep_last": _F,
+    "clay": [0.0, 0.0, NAN],
+    "csand": [0.0, 0.0, NAN],
+    "fmsand": [0.0, 0.0, NAN],
+    "diagnostic_totals": [_F[0], _F[1], NAN],
+    "sync_seconds": [_F[0], _F[1], NAN],
+}
+# These two stopped with a bare Python error, "cannot convert float NaN to integer".
+STOP_OLD = ("soil_type", "jdate")
+DIRECT_OLD = {
+    "u10m": NAN,
+    "soim_vol": 0.0,
+    "dens": NAN,
+    "snocov": 0.0,
+    "rn": 0.0,
+    "rc": 0.0,
+    "vegfrac": 0.0,
+    "luf": 0.0,
+    "lwmask": 0.0,
+    "layer_height": NAN,
+    "rjacm": NAN,
+    "clay": 0.0,
+    "csand": 0.0,
+    "fmsand": 0.0,
+}
+
+
+def direct_gap(name, value=NAN):
+    case = direct_case()
+    if name in ("clay", "csand", "fmsand"):
+        case.update(clay=np.array([[0.1]]), csand=np.array([[0.3]]), fmsand=np.array([[0.3]]))
+    case[name] = gap(case[name], value)
+    return case
+
+
+@pytest.mark.parametrize("name", list(DRIVER_OLD))
+def test_driver_warns_once_for_each_missing_input_and_keeps_the_old_numbers(name):
+    result, texts = our_warnings(fengsha_dust_driver, **driver_gap(name))
+    assert texts == [f"missing values in: {name} (1 cell)"]
+    np.testing.assert_allclose(sums(result), DRIVER_OLD[name], rtol=1e-12, equal_nan=True)
+
+
+@pytest.mark.parametrize("name", list(DIRECT_OLD))
+def test_dust_emission_called_directly_warns_once_and_keeps_the_old_flux(name):
+    result, texts = our_warnings(dust_emission, **direct_gap(name))
+    assert texts == [f"missing values in: {name} (1 cell)"]
+    np.testing.assert_allclose(result.sum(), DIRECT_OLD[name], rtol=1e-12, equal_nan=True)
+
+
+def test_every_argument_that_is_a_number_has_a_missing_value_case():
+    import inspect
+
+    def numbers(func):
+        return set(inspect.signature(func).parameters)
+
+    driver_only = {"scheme", "soil_type_is_premapped", "mpas", "settings"}
+    assert numbers(fengsha_dust_driver) - driver_only == set(DRIVER_OLD) | set(STOP_OLD)
+    direct_only = {"rain", "scheme", "soil_type_is_premapped", "settings"}
+    assert numbers(dust_emission) - direct_only == set(DIRECT_OLD) | {"soil_type", "jday"}
+
+
+@pytest.mark.parametrize("name", ["soil_type", "jdate"])
+def test_a_missing_soil_type_or_date_stops_with_the_input_named_not_a_bare_python_error(name):
+    # The soil type picks the row of every soil table and the date picks the vegetation height
+    # row. No number exists without them, so the run stops instead of warning.
+    with pytest.raises(ValueError, match=name):
+        fengsha_dust_driver(**driver_gap(name))
+    with pytest.raises(ValueError, match="soil_type .*selects the row"):
+        dust_emission(**direct_gap("soil_type"))
+    with pytest.raises(ValueError, match="jday"):
+        dust_emission(**{**direct_case(), "jday": NAN})  # was a silent winter vegetation height
+
+
+@pytest.mark.parametrize("value", [NAN, np.inf, -np.inf, 1e36, -1e36, 1e30])
+def test_nan_infinite_and_the_cesm_fill_value_all_count_as_missing_with_no_second_warning(value):
+    # vegfrac, soim_vol and the PX texture also have the older range checks: a fill value must
+    # not trigger both.
+    for name in ("u10m", "soim_vol", "vegfrac", "snocov", "rn", "clay", "csand", "jacobm"):
+        _, texts = our_warnings(fengsha_dust_driver, **driver_gap(name, value))
+        assert texts == [f"missing values in: {name} (1 cell)"], name
+
+
+def test_a_large_but_real_value_is_not_missing():
+    _, texts = our_warnings(fengsha_dust_driver, **driver_gap("layer_height", 1e29))
+    assert texts == []
+
+
+def test_the_missing_warning_comes_before_the_stop_that_a_fill_value_can_trigger():
+    # A fill value in luf gives land-use cover above 100, which stops the run as CMAQ does.
+    # The user must still see which input held the fill value.
+    case = driver_gap("luf", 1e36)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="elus outside 0 to 100"):
+            fengsha_dust_driver(**case)
+    assert [str(w.message) for w in caught] == ["missing values in: luf (1 cell)"]
+
+
+def test_the_warning_names_every_gap_with_its_count_of_cells_in_argument_order():
+    case = driver_case()
+    case = {
+        k: np.repeat(np.asarray(v, dtype=float), 5, axis=0) if isinstance(v, np.ndarray) else v
+        for k, v in case.items()
+    }
+    case["u10m"][:3] = NAN
+    case["vegfrac"][4] = 1e36
+    case["layer_height"][:2] = NAN
+    _, texts = our_warnings(fengsha_dust_driver, **case)
+    assert texts == ["missing values in: u10m (3 cells), vegfrac (1 cell), layer_height (2 cells)"]
+
+
+def test_valid_input_gives_no_warning_from_the_driver_or_the_direct_calls():
+    assert our_warnings(fengsha_dust_driver, **driver_case())[1] == []
+    assert our_warnings(fengsha_dust_driver, **driver_gap("clay", 0.1))[1] == []  # PX texture
+    assert our_warnings(dust_emission, **direct_case())[1] == []
+    assert (
+        our_warnings(dust_emission, **direct_case(rain=np.array([[0.0]]), rn=None, rc=None))[1]
+        == []
+    )
+
+
+def _two_cells(case, close, valid=("layer_height", "jacobm", "wmax_last", "sd_ep_last", "rjacm")):
+    """Two cells: the case, and a cell of NaN that `close` (a dict of values) closes."""
+    out = {}
+    for key, array in case.items():
+        if isinstance(array, np.ndarray) and array.ndim >= 1:
+            second = np.array(array, dtype=float) if key in valid else np.full(array.shape, NAN)
+            out[key] = np.concatenate([np.asarray(array, dtype=float), second], axis=0)
+        else:
+            out[key] = array
+    for key, value in close.items():
+        out[key][1] = value
+    return out
+
+
+CLOSERS = {  # what closes a cell with a valid value
+    "water (lwmask 0)": {"lwmask": 0.0},
+    "rain above 0.0254": {"rn": 0.1, "rc": 0.0},
+    "snow cover 0.5": {"snocov": 0.5},
+}
+
+
+@pytest.mark.parametrize("closer", CLOSERS)
+def test_gaps_on_a_cell_that_a_valid_gate_closes_give_no_warning_and_no_stop(closer):
+    # Real maps hold fill values over the sea and under snow. Nothing there is used, not even
+    # the soil type, which stopped the run with a bare Python error (also on a water cell).
+    one = fengsha_dust_driver(**driver_case())
+    case = _two_cells(driver_case(), CLOSERS[closer])
+    result, texts = our_warnings(fengsha_dust_driver, **case)
+    assert texts == []
+    np.testing.assert_array_equal(result["dust_em"][0], one["dust_em"][0])
+    np.testing.assert_array_equal(result["dust_em"][1], 0.0)
+    direct = _two_cells(direct_case(), CLOSERS[closer])
+    assert our_warnings(dust_emission, **direct)[1] == []
+
+
+@pytest.mark.parametrize("fill", [NAN, 1e36])
+def test_a_missing_soil_type_on_a_water_cell_changes_no_output_of_that_cell(fill):
+    # CMAQ reads the soil type of every cell, so it stopped with a bare Python error. A water
+    # cell never emits, so its soil type now does not matter: every output, diagnostics
+    # included (the clamped vegetation fraction), equals the output with a valid soil type.
+    valid = _two_cells(driver_case(), {"lwmask": 0.0, "soil_type": 2.0})
+    gapped = _two_cells(driver_case(), {"lwmask": 0.0, "soil_type": fill})
+    for case in (valid, gapped):  # everything else of the water cell is valid and the same
+        for key in ("u10m", "soim_vol", "dens", "snocov", "rn", "rc", "vegfrac", "luf"):
+            case[key][1] = case[key][0]
+    want, texts_valid = our_warnings(fengsha_dust_driver, **valid)
+    got, texts = our_warnings(fengsha_dust_driver, **gapped)
+    assert texts == texts_valid == []
+    for key in want:
+        np.testing.assert_array_equal(got[key], want[key], err_msg=key)
+
+
+def test_gaps_on_a_cell_with_no_land_use_cover_give_no_warning():
+    # No desert or farm cover: the cell never emits, so wind, moisture, density and soil type
+    # are not used.
+    case = _two_cells(driver_case(), {})
+    case["luf"][1] = 0.0
+    result, texts = our_warnings(fengsha_dust_driver, **case)
+    assert texts == []
+    np.testing.assert_array_equal(result["dust_em"][1], 0.0)
+
+
+def test_a_gap_in_a_gate_value_itself_counts_when_no_other_gate_closes_the_cell():
+    # Missing rain: the cell may be dry or not, so it counts. Closed by water: it does not.
+    assert our_warnings(fengsha_dust_driver, **driver_gap("rn"))[1] == [
+        "missing values in: rn (1 cell)"
+    ]
+    case = driver_gap("rn")
+    case["lwmask"] = np.array([[0.0]])
+    assert our_warnings(fengsha_dust_driver, **case)[1] == []
+
+
+def test_inputs_that_every_cell_reaches_count_on_water_cells_too():
+    # surface_rate = dust_em * layer_height / rjacm touches every cell, so a gap there is NaN
+    # on the water cell as well.
+    water = driver_case(lwmask=np.array([[0.0]]), layer_height=np.array([[NAN]]))
+    result, texts = our_warnings(fengsha_dust_driver, **water)
+    assert texts == ["missing values in: layer_height (1 cell)"]
+    assert np.isnan(result["surface_rate"]).all()
+
+
+def test_gaps_in_the_parts_of_an_input_that_the_driver_never_reads_give_no_warning():
+    case = driver_case()
+    case["dens"] = gap(case["dens"], NAN, (0, 1, 0))  # only the first level is read
+    assert our_warnings(fengsha_dust_driver, **case)[1] == []
+    mpas = driver_case(mpas=True, soim_vol=np.array([[[0.02], [NAN]]]), jacobm=np.array([[NAN]]))
+    assert our_warnings(fengsha_dust_driver, **mpas)[1] == []  # first layer only; jacobm unread
+    modis = driver_case(scheme="modis", luf=np.array([[[NAN]]]))
+    assert our_warnings(fengsha_dust_driver, **modis)[1] == []  # modis reads no land-use column
+
+
+def test_the_driver_gives_one_warning_not_one_per_part_and_dust_hflux_keeps_quiet_inside():
+    case = driver_case(
+        u10m=np.array([[NAN]]), dens=np.array([[[NAN], [1.0]]]), vegfrac=np.array([[NAN]])
+    )
+    _, texts = our_warnings(fengsha_dust_driver, **case)
+    assert texts == ["missing values in: u10m (1 cell), dens (1 cell), vegfrac (1 cell)"]
+    _, texts = our_warnings(
+        dust_emission, **direct_case(u10m=np.array([[NAN]]), dens=np.array([[NAN]]))
+    )
+    assert texts == ["missing values in: u10m (1 cell), dens (1 cell)"]
+
+
+def test_dust_hflux_called_directly_warns_once_naming_each_missing_argument():
+    args = dict(dp=DP, soiltxt_cell=SOILTXT[0], fmoit=1.0, fruf=1.0, ustr=5.0, sd_ep=0.1, dens=1.2)
+    assert our_warnings(dust_hflux, **args)[1] == []
+    for name in args:
+        bad = {
+            **args,
+            name: np.array([NAN, 1.0, 1.0, 1.0]) if name in ("dp", "soiltxt_cell") else NAN,
+        }
+        result, texts = our_warnings(dust_hflux, **bad)
+        assert texts == [f"missing values in: {name} (1 cell)"]
+
+
+def test_dust_emission_called_with_rain_names_rain_not_rn_and_rc():
+    case = direct_case(rain=np.array([[NAN]]), rn=None, rc=None)
+    result, texts = our_warnings(dust_emission, **case)
+    assert texts == ["missing values in: rain (1 cell)"]
+    assert result.sum() == 0.0  # as before: a missing rain closes the cell
+    # A rain that closes the cell (above 0.0254 m) makes the other gaps unused.
+    two = _two_cells(direct_case(rain=np.array([[0.0]]), rn=None, rc=None), {"rain": 0.1})
+    assert our_warnings(dust_emission, **two)[1] == []
+
+
+def test_the_missing_warning_points_at_the_line_that_called_the_scheme():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fengsha_dust_driver(**driver_gap("u10m"))  # THIS LINE
+    assert caught[0].filename == __file__
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        dust_emission(**direct_gap("u10m"))
+    assert caught[0].filename == __file__
+
+
+# ============================================================================
+# Settings check
+# ============================================================================
+# Why it matters: a bad setting gave no message. A negative amen, cfac, eropot, flxfac or fracmj
+# gave a negative flux, fracmj and fracmk that add to 2 gave twice the flux, a missing dp element
+# dropped that size, reversed dp or dgv gave a wrong flux, z0_low_power 0 or below gave 100 to 4
+# million times the flux, wind_height 0 gave NaN. CMAQ fixes every one of these in the code (no
+# namelist), so the check refuses them when the settings are made.
+_BAD_NONNEG = [-0.5, NAN, np.inf]  # a scale factor on the flux or the threshold
+_BAD_POSITIVE = [0.0, -1.0, NAN, np.inf]  # a size, density, or a divisor, logarithm or root
+_D = Ls99Settings()
+
+
+def _with(name, index, value):
+    """The default table `name` with one entry changed (a tuple of tuples is also handled)."""
+    table = [list(row) if isinstance(row, tuple) else row for row in getattr(_D, name)]
+    row, col = index if isinstance(index, tuple) else (index, None)
+    if col is None:
+        table[row] = value
+    else:
+        table[row][col] = value
+    return tuple(tuple(row) if isinstance(row, list) else row for row in table)
+
+
+BAD_VALUES = {
+    "rhop": _BAD_POSITIVE,
+    **dict.fromkeys(
+        "a_thresh b_thresh amen cfac moist_cutoff moist_scale mv sigv betav mb sigb betab "
+        "lambda_v fruf_cap fracmj fracmk".split(),
+        _BAD_NONNEG,
+    ),
+    "dp": [
+        DP[::-1],
+        (690e-6, 210e-6, 125e-6),
+        (690e-6, 210e-6, 125e-6, NAN),
+        (690e-6, 210e-6, 125e-6, 0.0),
+        (690e-6, 210e-6, 125e-6, -2e-6),
+        (690e-6, 690e-6, 125e-6, 2e-6),
+    ],
+    "eropot": [(0.08, -1.0, 0.12), (0.08, 1.0), (NAN, 1.0, 0.12)],
+    "soiltxt": [
+        _D.soiltxt[:15],
+        _with("soiltxt", (0, 0), -0.1),
+        _with("soiltxt", (0, 0), 1.5),
+        _with("soiltxt", (3, 2), NAN),
+        tuple(row[:3] for row in _D.soiltxt),
+    ],
+    "soilml1": [_D.soilml1[:15], _with("soilml1", 0, -0.1), _with("soilml1", 0, NAN)],
+    "flxfac1": [(*_D.flxfac1[:4],), (-1e-5, *_D.flxfac1[1:]), (NAN, *_D.flxfac1[1:])],
+    "flxfac2": [(*_D.flxfac2[:4],), (-1.0, *_D.flxfac2[1:]), (NAN, *_D.flxfac2[1:])],
+    "soimt_base": _BAD_POSITIVE,
+    "soimt_sand": [-0.6, NAN, np.inf],  # 0.511 - 0.6 sand divides the moisture conversion
+    "veg_max": [0.0, 1.0, 1.2, -0.1, NAN],
+    "veg_min": [-0.1, 1.0, 0.99, NAN],  # 0.99 is above veg_max
+    "lambdab": [
+        (0.03, 0.04, 0.0001),
+        (0.03, 0.04, 0.0, 0.15),
+        (0.03, -0.04, 0.0001, 0.15),
+        (NAN,) * 4,
+    ],
+    "hb_lambdab": [
+        (6e-4, 8e-4, 2e-6),
+        (6e-4, 8e-4, 0.0, 3e-3),
+        (6e-4, -8e-4, 2e-6, 3e-3),
+        (NAN,) * 4,
+    ],
+    "hv_seasonal": [
+        _D.hv_seasonal[:8],
+        _with("hv_seasonal", (0, 0), 0.0),
+        _with("hv_seasonal", (2, 1), NAN),
+        tuple(row[:3] for row in _D.hv_seasonal),
+    ],
+    **dict.fromkeys("z0_low_scale z0_split z0_high_scale wind_height".split(), _BAD_POSITIVE),
+    "z0_low_power": [0.0, -1.07, NAN, np.inf],
+    "dust_dens": [(2200.0,), (0.0, 2156.55), (NAN, 2156.55), (2200.0, -1.0)],
+    "spcfac": [
+        tuple(row + (0.0,) for row in _D.spcfac),
+        _with("spcfac", (0, 0), 1.5),
+        _with("spcfac", (0, 0), -0.1),
+        _with("spcfac", (0, 0), NAN),
+        (0.5, 0.5),
+        (),
+    ],
+    "dgv": [DGV[::-1], (0.0, 5.259), (NAN, 5.259), (1.3914,), (1.3914, 5.259, 9.0)],
+}
+_OFFSET = "an offset, slope or coefficient: any sign has a meaning"
+_CUT = "a cutoff compared with a field: any value only moves the gate (the tests use -0.001)"
+NO_LIMIT = {
+    "kvh_offset": _OFFSET,
+    "wmax_clay": _OFFSET,
+    "wmax_base": _OFFSET,
+    "moist_power": "an exponent: a negative one is a valid law",
+    "z0_high_power": "an exponent: negative by default (the roughness falls with cover)",
+    "rain_max": _CUT,
+    "snow_max": _CUT,
+}
+# Mass fractions that do not add up to their source total give a warning, not an error. The
+# words are what the warning must contain.
+WARN_VALUES = {
+    "fracmj": [(0.5, "fracmj + fracmk")],
+    "fracmk": [(0.93 * 2, "fracmj + fracmk")],
+    "soiltxt": [(_with("soiltxt", (0, 0), 0.66), "soiltxt row 1 fractions sum to 1.2")],
+    "spcfac": [(_with("spcfac", (0, 0), 0.5), "spcfac mode 1 fractions sum to")],
+}
+VALID_NON_DEFAULT = {
+    "dp": (700e-6, 200e-6, 120e-6, 3e-6),
+    "eropot": (0.1, 0.9, 0.2),
+    "soiltxt": _with("soiltxt", 0, (0.45, 0.45, 0.05, 0.05)),
+    "soilml1": _with("soilml1", 0, 0.3),
+    "flxfac1": (6e-5, 5e-5, 9e-5, 2e-5, 1e-6),
+    "flxfac2": (1.5, 1.0, 1.1, 0.2, 0.3),
+    "veg_max": 0.9,
+    "veg_min": 0.01,
+    "lambdab": (0.02, 0.05, 0.0002, 0.1),
+    "hb_lambdab": (5e-4, 9e-4, 3e-6, 2e-3),
+    "hv_seasonal": _with("hv_seasonal", (0, 0), 0.07),
+    "dust_dens": (2300.0, 2100.0),
+    "spcfac": _with("spcfac", (0, 0), 0.03),
+    "dgv": (1.5, 5.0),
+    "fracmj": 0.08,
+    "fracmk": 0.92,
+    "snow_max": 0.002,
+    "rain_max": 0.03,
+}
+
+
+def valid_value(name):
+    if name in VALID_NON_DEFAULT:
+        return VALID_NON_DEFAULT[name]
+    return getattr(_D, name) * 1.5
+
+
+def valid_changes(name):
+    """The change for one setting. The two mode fractions must keep their sum of 1."""
+    changes = {name: valid_value(name)}
+    if name in ("fracmj", "fracmk"):
+        changes = {"fracmj": 0.08, "fracmk": 0.92}
+    return changes
+
+
+def test_every_setting_has_a_row_in_the_table_of_bad_values_or_of_no_limit():
+    # A setting added to the class without a row fails here: its rule must be decided.
+    assert set(BAD_VALUES) | set(NO_LIMIT) == set(tunable_names(Ls99Settings))
+    assert not set(BAD_VALUES) & set(NO_LIMIT)  # no setting in two tables
+    assert set(WARN_VALUES) <= set(BAD_VALUES)  # a table with a sum still refuses bad numbers
+
+
+@pytest.mark.parametrize("name", tunable_names(Ls99Settings))
+def test_each_setting_accepts_a_valid_non_default_value_without_a_warning(name):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        changed = replace(Ls99Settings(), **valid_changes(name))
+    assert getattr(changed, name) == valid_value(name)
+
+
+BAD_PAIRS = [(n, v) for n, values in BAD_VALUES.items() for v in values]
+
+
+@pytest.mark.parametrize("name,value", BAD_PAIRS, ids=[f"{n}={v!r}"[:60] for n, v in BAD_PAIRS])
+def test_a_bad_setting_is_refused_with_its_name_and_value(name, value):
+    with pytest.raises(ValueError, match=re.escape(f"{name} = ")):
+        replace(Ls99Settings(), **{name: value})
+    with pytest.raises(ValueError, match=re.escape(f"{name} = ")):
+        Ls99Settings(**{name: value})  # the class itself, not only replace
+
+
+@pytest.mark.parametrize("name", sorted(NO_LIMIT))
+def test_a_setting_without_a_limit_still_refuses_missing_numbers_but_takes_zero_and_negatives(name):
+    for bad in (NAN, np.inf, -np.inf):
+        with pytest.raises(ValueError, match="must be finite"):
+            replace(Ls99Settings(), **{name: bad})
+    for value in (0.0, -1.0):
+        assert getattr(replace(Ls99Settings(), **{name: value}), name) == value
+
+
+WARN_PAIRS = [(n, v, t) for n, rows in WARN_VALUES.items() for v, t in rows]
+
+
+@pytest.mark.parametrize("name,value,text", WARN_PAIRS, ids=[f"{n}" for n, _, _ in WARN_PAIRS])
+def test_fractions_that_do_not_add_up_give_a_warning_and_are_kept(name, value, text):
+    with pytest.warns(DustInputWarning, match=re.escape(text)) as caught:
+        settings = replace(Ls99Settings(), **{name: value})
+    assert len(caught) == 1
+    assert getattr(settings, name) == value
+
+
+def test_mode_fractions_that_add_to_two_give_twice_the_flux_so_the_warning_is_the_only_guard():
+    case = driver_case()
+    one = fengsha_dust_driver(**case)["mode_mass"]
+    with pytest.warns(DustInputWarning, match="fracmj"):
+        twice = Ls99Settings(fracmj=0.14, fracmk=1.86)
+    np.testing.assert_allclose(
+        fengsha_dust_driver(**case, settings=twice)["mode_mass"], 2 * one, rtol=1e-12
+    )
+
+
+def test_the_default_tables_give_no_warning_whatever_their_sums():
+    # The source species table adds to 1.0155 and 1.0005, not to 1. That is the source, so the
+    # default must be silent. The soil rows of non-soil types add to 0.
+    assert np.asarray(ls99.SPCFAC).sum(axis=0).tolist() != [1.0, 1.0]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        Ls99Settings()
+        replace(Ls99Settings(), amen=2.0)
+
+
+def test_the_message_gives_the_field_the_value_and_the_rule():
+    with pytest.raises(ValueError) as error:
+        Ls99Settings(amen=-1.0)
+    assert str(error.value) == "amen = -1.0: must not be negative"
+    with pytest.raises(ValueError) as error:
+        Ls99Settings(wind_height=0.0)
+    assert str(error.value) == "wind_height = 0.0: must be positive"
+
+
+def test_reversed_sizes_are_refused_because_they_gave_a_wrong_flux_with_no_message():
+    with pytest.raises(ValueError, match=r"dp = .*sizes must decrease"):
+        Ls99Settings(dp=tuple(reversed(DP)))
+    with pytest.raises(ValueError, match=r"dgv = .*sizes must increase"):
+        Ls99Settings(dgv=(5.259, 1.3914))
+
+
+def test_a_scale_factor_of_zero_is_allowed_because_it_turns_the_part_off():
+    off = Ls99Settings(amen=0.0, cfac=0.0, flxfac1=(0.0,) * 5, fracmj=0.0, fracmk=1.0)
+    assert off.amen == 0.0
+    assert fengsha_dust_driver(**driver_case(), settings=off)["dust_em"].sum() == 0.0
+
+
+def test_a_zero_z0_low_power_gave_a_huge_flux_so_it_is_refused():
+    with pytest.raises(ValueError, match="z0_low_power = 0.0: must be positive"):
+        Ls99Settings(z0_low_power=0.0)
+
+
+def test_spcfac_and_dust_dens_may_be_none_so_the_driver_keeps_its_own_stop():
+    assert Ls99Settings(spcfac=None).spcfac is None
+    assert Ls99Settings(dust_dens=None).dust_dens is None
+
+
+def test_an_array_for_a_numeric_setting_is_checked_on_all_its_elements_and_runs():
+    with pytest.raises(ValueError, match="amen = "):
+        Ls99Settings(amen=np.array([1.0, -1.0, 2.0]))  # one bad element is enough
+    with pytest.raises(ValueError, match="must be finite"):
+        Ls99Settings(cfac=np.array([[1.0, NAN]]))
+    ok = Ls99Settings(dp=np.array(DP), spcfac=np.array(ls99.SPCFAC), dgv=np.array(DGV))
+    assert ok.dp.shape == (4,) and ok.spcfac.shape == (28, 2)
+    with pytest.raises(ValueError, match="dp = .*decrease"):
+        Ls99Settings(dp=np.array(DP[::-1]))
+    flux = fengsha_dust_driver(**driver_case(), settings=ok)
+    assert flux["dust_em"].sum() > 0
+
+
+def test_a_text_in_place_of_a_number_is_refused_with_the_field_name():
+    with pytest.raises(ValueError, match="amen = 'high': must be a number"):
+        Ls99Settings(amen="high")

@@ -127,7 +127,8 @@ from __future__ import annotations
 
 import os
 import warnings
-from dataclasses import dataclass, field, replace
+from copy import copy
+from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
 
 import numpy as np
@@ -222,6 +223,195 @@ LOFT_HEIGHT = 10.0
 SURFACE_GEOMETRY = 0.75
 EXTINCTION = (1.470e-6, 7.877e-7, 4.623e-7, 2.429e-7, 1.387e-7)
 VISIBILITY_SCALE = 3.912
+
+
+NSOIL = len(POROSITY_TABLE)  # WRF soil types 1 to 19
+NCLASS = 3  # soil classes of spoint: 1 clay, 2 silt, 3 sand
+
+
+# ---------------------------------------------------------------------------
+# Settings check. Run when a settings object is made (also by dataclasses.replace).
+# ---------------------------------------------------------------------------
+# Rule of each setting, read from the formula that uses it:
+#   any          finite number; no other limit (an offset, slope or exponent can be negative, a
+#                comparison cutoff has no impossible value)
+#   nonneg       0 or more: a scale factor on the flux or the threshold (0 turns the part off)
+#   positive     above 0: a size, density, divisor, logarithm argument or a cutoff that 0 would
+#                make every cell fail
+#   set_nonneg   as `nonneg`, but the Fortran user sets it (WRF namelist): a bad value warns and
+#                the calculation follows the Fortran. NaN raises.
+#   set_any      as `any`, set by the Fortran user: infinity warns, NaN raises
+#   table        a list, checked with `_TABLE_RULES`
+_RULES = {
+    "alpha": "set_nonneg",
+    "gamma": "set_any",
+    "smtune": "set_nonneg",
+    "ustune": "set_nonneg",
+    "znt_max": "positive",
+    "snow_max": "any",
+    "nonerodible_soil": "table",
+    "reff_salt": "table",
+    "den_salt": "table",
+    "spoint": "table",
+    "frac_salt": "table",
+    "distr_dust": "table",
+    "porosity_table": "table",
+    "betamax": "nonneg",
+    "cmb": "nonneg",
+    "beta_clay": "any",
+    "beta_offset": "any",
+    "veg_cutoff": "positive",
+    "dry_ruc_scale": "nonneg",
+    "dry_ruc_clay": "any",
+    "dry_ruc_offset": "any",
+    "dry_ruc_power": "any",
+    "dry_noah_scale": "nonneg",
+    "dry_noah_clay": "any",
+    "dry_noah_offset": "any",
+    "dry_noah_power": "any",
+    "dry_base_quad": "any",
+    "dry_base_linear": "any",
+    "soil_dens_sand": "positive",
+    "soil_dens_clay": "positive",
+    "moist_scale": "nonneg",
+    "moist_power": "any",
+    "iw_scale": "nonneg",
+    "iw_cohesion": "nonneg",
+    "iw_drag": "positive",
+    "iw_size": "nonneg",
+    "iw_offset": "any",
+    "iw_size_power": "any",
+    "iw_drag_power": "any",
+    "iw_diam_power": "any",
+    "loft_height": "positive",
+    "extinction": "table",
+    "visibility_scale": "nonneg",
+    "surface_geometry": "positive",
+}
+_RULE_TEXT = {
+    "any": "must be a finite number",
+    "nonneg": "must not be negative",
+    "positive": "must be positive",
+    "fraction": "must be between 0 and 1",
+    "class": f"must be a whole number from 1 to {NCLASS} (1 clay, 2 silt, 3 sand)",
+    "soil": f"must be a whole number from 1 to {NSOIL}",
+}
+# Tables: name -> (length, rule of each value). A length of None allows any length.
+_TABLE_RULES = {
+    "nonerodible_soil": (None, "soil"),
+    "reff_salt": (NGSALT, "positive"),
+    "den_salt": (NGSALT, "positive"),
+    "spoint": (NGSALT, "class"),
+    "frac_salt": (NGSALT, "nonneg"),
+    "distr_dust": (NDUST, "nonneg"),
+    "porosity_table": (NSOIL, "fraction"),
+    "extinction": (NDUST, "nonneg"),
+}
+FRACTION_SUM_TOLERANCE = 1.0e-6
+# The source frac_salt of the sand class is 3 * 0.333 = 0.999, so the sum per class is not exact.
+SALT_FRACTION_SUM_TOLERANCE = 2.0e-3
+
+
+def _as_numbers(name, value):
+    try:
+        return np.asarray(value, dtype=float)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} = {value!r}: must be a number") from None
+
+
+def _holds(a, rule):
+    """True where each value of `a` obeys `rule`."""
+    if rule == "any":
+        return True
+    if rule == "nonneg":
+        return np.all(a >= 0.0)
+    if rule == "positive":
+        return np.all(a > 0.0)
+    if rule == "fraction":
+        return np.all((a >= 0.0) & (a <= 1.0))
+    whole = np.all(a == np.floor(a))
+    if rule == "class":
+        return whole and np.all((a >= 1.0) & (a <= NCLASS))
+    return whole and np.all((a >= 1.0) & (a <= NSOIL))  # "soil"
+
+
+def _check_number(name, value, rule, each=False):
+    """Raise ValueError unless every element of `value` obeys `rule`."""
+    a = _as_numbers(name, value)
+    if not np.all(np.isfinite(a)):
+        raise ValueError(f"{name} = {value!r}: must be finite (not NaN or infinite)")
+    if not _holds(a, rule):
+        raise ValueError(
+            f"{name} = {value!r}: " + ("each value " if each else "") + _RULE_TEXT[rule]
+        )
+    return a
+
+
+def _check_user_number(name, value, rule, stacklevel=5):
+    """A number that the Fortran user sets. NaN raises, any other bad value warns."""
+    a = _as_numbers(name, value)
+    if np.any(np.isnan(a)):
+        raise ValueError(f"{name} = {value!r}: must be a number, not NaN")
+    if not np.all(np.isfinite(a)):
+        text = _RULE_TEXT["any"]
+    elif rule == "set_nonneg" and not np.all(a >= 0.0):
+        text = _RULE_TEXT["nonneg"]
+    else:
+        return
+    warnings.warn(
+        f"{name} = {value!r}: {text}. The calculation follows the Fortran.",
+        AfwaInputWarning,
+        stacklevel=stacklevel,
+    )
+
+
+def _check_table(name, value, length, rule):
+    a = _as_numbers(name, value)
+    if a.ndim != 1 or (length is not None and a.size != length):
+        count = "a list of numbers" if length is None else f"a list of {length} numbers"
+        raise ValueError(f"{name} = {value!r}: must be {count}")
+    if name == "spoint" and np.asarray(value).dtype.kind not in "iu":
+        raise ValueError(f"{name} = {value!r}: must be whole numbers of integer type")
+    return _check_number(name, value, rule, each=True)
+
+
+def _check_settings(s):
+    """Raise ValueError for a setting that cannot give a meaningful result (see `_RULES`).
+
+    The four WRF namelist numbers (`alpha`, `gamma`, `smtune`, `ustune`) warn instead, as the
+    Fortran calculates with any value. A table of fractions that does not sum to its source total
+    gives a warning. A number given as an array holds one value per cell, and the values of sea
+    cells are not used. `_check_cell_settings` checks such an array on the land cells at each call.
+    """
+    for name, rule in _RULES.items():
+        value = getattr(s, name)
+        if rule == "table":
+            length, each = _TABLE_RULES[name]
+            _check_table(name, value, length, each)
+        elif np.ndim(value) > 0:
+            continue
+        elif rule.startswith("set_"):
+            _check_user_number(name, value, rule)
+        else:
+            _check_number(name, value, rule)
+    total = float(np.sum(np.asarray(s.distr_dust, dtype=float)))
+    if abs(total - 1.0) > FRACTION_SUM_TOLERANCE:
+        warnings.warn(
+            f"distr_dust = {s.distr_dust!r} sum to {total:g}, not 1",
+            AfwaInputWarning,
+            stacklevel=4,
+        )
+    classes = np.asarray(s.spoint)
+    fractions = np.asarray(s.frac_salt, dtype=float)
+    for k in range(1, NCLASS + 1):
+        if np.any(classes == k):
+            total = float(np.sum(fractions[classes == k]))
+            if abs(total - 1.0) > SALT_FRACTION_SUM_TOLERANCE:
+                warnings.warn(
+                    f"frac_salt = {s.frac_salt!r} sum to {total:g} for soil class {k}, not 1",
+                    AfwaInputWarning,
+                    stacklevel=4,
+                )
 
 
 @dataclass(frozen=True)
@@ -399,10 +589,84 @@ class AfwaSettings:
                 value = value.copy()
                 value.setflags(write=False)
                 object.__setattr__(self, name, value)
+        _check_settings(self)
 
 
 def tunable_names(settings_class):
     return tuple(item.name for item in dataclass_fields(settings_class))
+
+
+def _check_cell_settings(settings, oro):
+    """Check the settings that are arrays, on the land cells, with the rules of `_RULES`.
+
+    An array of grid shape gives one value per cell; only the cells with `oro < 1.5` count.
+    Raises ValueError, or warns for a WRF namelist number, as `_check_settings` does.
+    """
+    if settings is None:
+        return
+    land = np.asarray(oro) < 1.5
+    for name, rule in _RULES.items():
+        value = getattr(settings, name)
+        if rule == "table" or np.ndim(value) == 0:
+            continue
+        values = np.asarray(value)
+        if values.shape == land.shape:
+            values = values[land]
+        if rule.startswith("set_"):
+            _check_user_number(name, values, rule, stacklevel=4)
+        else:
+            _check_number(name, values, rule)
+
+
+class AfwaInputWarning(UserWarning):
+    """Missing input, a WRF namelist setting outside its meaningful range, or a table of
+    fractions that does not sum to its source total."""
+
+
+MISSING_LIMIT = 1.0e30  # a value of this size or more is a fill value (CESM uses 1e36)
+
+
+def _is_missing(x):
+    """True where a value is NaN, infinite or a fill value (absolute value 1e30 or more)."""
+    try:
+        a = np.asarray(x, dtype=float)
+    except (TypeError, ValueError):
+        return np.zeros(np.shape(x), dtype=bool)
+    with np.errstate(invalid="ignore"):
+        return ~np.isfinite(a) | (np.abs(a) >= MISSING_LIMIT)
+
+
+def _flag(missing):
+    """Array of NaN where `missing` is True, else 0. Lets `_warn_missing` count a reduced mask."""
+    return np.where(missing, np.nan, 0.0)
+
+
+def _warn_missing(entries, stacklevel=3):
+    """One `AfwaInputWarning` that names each input with missing values.
+
+    `entries` is a list of `(name, values, cells)`. A value counts only on the cells where the
+    calculation uses it. An entry whose values are None is skipped.
+    """
+    found = []
+    for name, values, cells in entries:
+        if values is None:
+            continue
+        count = int(np.count_nonzero(_is_missing(values) & cells))
+        if count:
+            found.append(f"{name} ({count} {'cell' if count == 1 else 'cells'})")
+    if found:
+        warnings.warn(
+            "missing values in: " + ", ".join(found), AfwaInputWarning, stacklevel=stacklevel
+        )
+
+
+def _check_switches(**switches):
+    """Raise ValueError for a missing option switch: it selects a formula or an output."""
+    for name, value in switches.items():
+        if np.ndim(value) != 0 or np.any(_is_missing(value)):
+            raise ValueError(
+                f"{name} = {value!r}: an option switch must be one number, not missing"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -626,25 +890,38 @@ def _afwa_land_fields(fields, land):
             for item in dataclass_fields(settings)
             if np.shape(getattr(settings, item.name)) == land.shape
         }
-        packed["settings"] = replace(settings, **spatial) if spatial else settings
+        if spatial:
+            # A copy, not `replace`: the settings were checked once, when they were made.
+            packed["settings"] = copy(settings)
+            for name, value in spatial.items():
+                object.__setattr__(packed["settings"], name, value)
+        else:
+            packed["settings"] = settings
     return packed
 
 
-def _warn_land_inputs(erod, clay, sand, volsm=None):
-    """Warn on impossible land inputs while retaining WRF's arithmetic."""
-    if np.any((erod < 0) | (erod > 1) | ~np.isfinite(erod)):
+def _warn_land_inputs(erod, clay, sand, volsm=None, skip_missing=False):
+    """Warn on impossible land inputs while retaining WRF's arithmetic.
+
+    With `skip_missing`, a missing value (see `_is_missing`) is not out of range: the warning
+    for missing values names it.
+    """
+
+    def out(bad, *values):
+        if skip_missing:
+            for v in values:
+                bad = bad & ~_is_missing(v)
+        return np.any(bad)
+
+    if out((erod < 0) | (erod > 1) | ~np.isfinite(erod), erod):
         warnings.warn("[dust_afwa] land erod outside [0,1]", UserWarning)
-    if np.any(
-        (clay < 0)
-        | (clay > 1)
-        | ~np.isfinite(clay)
-        | (sand < 0)
-        | (sand > 1)
-        | ~np.isfinite(sand)
-        | (clay + sand > 1)
+    if (
+        out((clay < 0) | (clay > 1) | ~np.isfinite(clay), clay)
+        or out((sand < 0) | (sand > 1) | ~np.isfinite(sand), sand)
+        or out(clay + sand > 1, clay, sand)
     ):
         warnings.warn("[dust_afwa] land clay or sand outside soil fractions", UserWarning)
-    if volsm is not None and np.any((volsm < 0) | (volsm > 1) | ~np.isfinite(volsm)):
+    if volsm is not None and out((volsm < 0) | (volsm > 1) | ~np.isfinite(volsm), volsm):
         warnings.warn("[dust_afwa] land volsm outside [0,1]", UserWarning)
 
 
@@ -728,6 +1005,225 @@ def _afwa_thresholds(
     return np.maximum(u_ts, 0.0)
 
 
+def _missing_entries(
+    ustar,
+    volsm,
+    airden,
+    znt,
+    snowh,
+    erod,
+    clay,
+    sand,
+    oro,
+    isltyp,
+    dust_veg,
+    vegfra,
+    lai_vegmask,
+    dust_dsr,
+    erod_dri,
+    dust_soils,
+    clay_nga,
+    sand_nga,
+    settings,
+    driver=False,
+):
+    """The `_warn_missing` entries of the flux inputs, and the map of the cells that are land.
+
+    A cell can emit when it is land, not a masked soil type, not too rough, snow free and
+    erodible. A missing value of a mask input does not close the cell: the cell counts. The
+    lofting diagnostic of the driver (`driver=True`) is also calculated where the cell cannot
+    emit but is land with positive erodibility, so the inputs of that diagnostic count there.
+    The regional datasets count only where their selector uses them, with the same tests as
+    `_afwa_surface_fields`. Returns `(entries, land, loft)`: `land` is every cell that is not
+    water, `loft` the cells of the lofting diagnostic.
+    """
+    miss = _is_missing
+    with np.errstate(invalid="ignore"):
+        water = ~miss(oro) & (np.asarray(oro) >= 1.5)
+        soil_masked = ~miss(isltyp) & np.isin(isltyp, settings.nonerodible_soil)
+        rough = ~miss(znt) & (np.asarray(znt) > settings.znt_max)
+        snowy = ~miss(snowh) & (np.asarray(snowh) > settings.snow_max)
+        erod_a = np.asarray(erod, dtype=float)
+        erod_gaps = miss(erod_a)
+        if dust_dsr == 1 and erod_dri is not None:
+            dri = np.asarray(erod_dri, dtype=float)
+            dri_gaps = miss(dri)
+            from_dri = dri[..., 0] >= 0
+            total = np.where(from_dri, dri.sum(axis=-1), erod_a.sum(axis=-1))
+            total_gaps = np.where(from_dri, dri_gaps.any(axis=-1), erod_gaps.any(axis=-1))
+            dri_flag = dri_gaps[..., 0] | (from_dri & dri_gaps[..., 1:].any(axis=-1))
+            erod_gaps_used = erod_gaps.any(axis=-1) & ~from_dri
+        else:
+            total = erod_a.sum(axis=-1)
+            total_gaps = erod_gaps.any(axis=-1)
+            dri_flag = None
+            erod_gaps_used = total_gaps
+        if dust_veg == 1:
+            vegetated = ~miss(vegfra) & (np.asarray(vegfra) >= settings.veg_cutoff)
+        elif dust_veg == 2:
+            vegetated = ~miss(lai_vegmask) & (np.asarray(lai_vegmask) == 0.0)
+        else:
+            vegetated = ~miss(erod_a[..., 0]) & (erod_a[..., 0] == 0.0)
+            erod_gaps_used = erod_gaps_used | erod_gaps[..., 0]
+        no_erod = vegetated | (~total_gaps & (total <= 0.0))
+        if dust_soils == 1:
+            from_nga = np.asarray(clay_nga) >= 0
+        else:
+            from_nga = np.zeros(np.shape(oro), dtype=bool)
+    land = ~water
+    emit = land & ~soil_masked & ~rough & ~snowy & ~no_erod
+    loft = land & ~no_erod
+    flux_cells = loft if driver else emit
+    entries = [
+        ("ustar", ustar, flux_cells),
+        ("volsm", volsm, flux_cells),
+        ("airden", airden, flux_cells),
+        ("znt", znt, flux_cells),
+        ("snowh", snowh, emit),
+        ("erod", _flag(erod_gaps_used), emit),
+        ("clay", clay, flux_cells & ~from_nga),
+        ("sand", sand, emit & ~from_nga),
+        ("oro", oro, emit),
+        ("isltyp", isltyp, emit),
+    ]
+    if dust_veg == 1:
+        entries.append(("vegfra", vegfra, emit))
+    elif dust_veg == 2:
+        entries.append(("lai_vegmask", lai_vegmask, emit))
+    if dust_dsr == 1 and dri_flag is not None:
+        entries.append(("erod_dri", _flag(dri_flag), emit))
+    if dust_soils == 1:
+        entries.append(("clay_nga", clay_nga, flux_cells))
+        entries.append(("sand_nga", sand_nga, emit & from_nga))
+    return entries, land, loft
+
+
+def _dust_emission_afwa(
+    ustar,
+    volsm,
+    airden,
+    znt,
+    snowh,
+    erod,
+    clay,
+    sand,
+    oro,
+    isltyp,
+    dust_veg=0,
+    vegfra=None,
+    lai_vegmask=None,
+    dust_smois=0,
+    sf_surface_physics=-1,
+    dust_dsr=0,
+    erod_dri=None,
+    dust_soils=0,
+    clay_nga=None,
+    sand_nga=None,
+    settings=None,
+):
+    """`dust_emission_afwa` without the check for missing values."""
+    settings = AfwaSettings() if settings is None else settings
+    _check_switches(
+        dust_veg=dust_veg,
+        dust_smois=dust_smois,
+        sf_surface_physics=sf_surface_physics,
+        dust_dsr=dust_dsr,
+        dust_soils=dust_soils,
+    )
+    fields = locals().copy()
+    shape = np.shape(oro)
+    if np.shape(erod) != (*shape, 3):
+        raise ValueError("[dust_afwa] erod must have shape [x, y, 3]")
+    for name, value in (
+        ("ustar", ustar),
+        ("volsm", volsm),
+        ("airden", airden),
+        ("znt", znt),
+        ("snowh", snowh),
+        ("clay", clay),
+        ("sand", sand),
+        ("isltyp", isltyp),
+    ):
+        if np.shape(value) != shape:
+            raise ValueError(f"[dust_afwa] {name} shape must match oro")
+    chosen = (
+        ("erod_dri", erod_dri, (*shape, 3)) if dust_dsr == 1 else None,
+        ("clay_nga", clay_nga, shape) if dust_soils == 1 else None,
+        ("sand_nga", sand_nga, shape) if dust_soils == 1 else None,
+        ("vegfra", vegfra, shape) if dust_veg == 1 else None,
+        ("lai_vegmask", lai_vegmask, shape) if dust_veg == 2 else None,
+    )
+    for item in chosen:
+        if item is not None:
+            name, value, expected = item
+            if value is None or np.shape(value) != expected:
+                raise ValueError(
+                    f"[dust_afwa] selected option requires {name} with shape {expected}"
+                )
+    land = oro < 1.5
+    if not land.all():
+        flux = np.zeros((*oro.shape, NDUST))
+        if land.any():
+            flux[land] = _dust_emission_afwa(**_afwa_land_fields(fields, land))[:, 0, :]
+        return flux
+    erod_eff, clay, sand = _afwa_surface_fields(
+        erod,
+        clay,
+        sand,
+        dust_dsr,
+        erod_dri,
+        dust_soils,
+        clay_nga,
+        sand_nga,
+        dust_veg,
+        vegfra,
+        lai_vegmask,
+        settings,
+    )
+    _warn_land_inputs(erod, clay, sand, volsm, skip_missing=True)
+
+    us = (ustar * settings.ustune)[:, :, np.newaxis]
+    u_ts = _afwa_thresholds(volsm, clay, airden, isltyp, dust_smois, sf_surface_physics, settings)
+
+    # --- saltation surface-area weighting -----------------------------------
+    ds_rel = saltation_area_fraction(clay, sand, settings)  # [x,y,smx]
+
+    # --- emission mask: land, erodible, not too rough, snow-free ------------
+    emit_mask = land & (erod_eff > 0.0) & ~(znt > settings.znt_max) & ~(snowh > settings.snow_max)
+    non_erodible = np.isin(isltyp, settings.nonerodible_soil)
+    emit_mask = emit_mask & (~non_erodible)
+
+    # --- saltation flux per bin (MB95), only where u* > u_ts ----------------
+    can_salt = (us > u_ts) & emit_mask[:, :, np.newaxis]
+    # Inactive cells use a safe denominator; emitting cells retain the same arithmetic.
+    salt_us = np.where(can_salt, us, 1.0)
+    salt = np.where(
+        can_salt,
+        settings.cmb
+        * ds_rel
+        * (airden[:, :, np.newaxis] / GRAV)
+        * salt_us**3
+        * (1.0 + u_ts / salt_us)
+        * (1.0 - (u_ts**2) / (salt_us**2)),
+        0.0,
+    )  # [x,y,smx] kg m^-1 s^-1
+
+    # --- sandblasting efficiency beta (clay-driven, capped) -----------------
+    beta = np.minimum(
+        10.0 ** (settings.beta_clay * clay + settings.beta_offset), settings.betamax
+    )  # [x,y]
+
+    # --- total vertical (emitted) mass flux ---------------------------------
+    salt_total = salt.sum(axis=-1)  # [x,y] kg m^-1 s^-1
+    emit = salt_total * (erod_eff**settings.gamma) * settings.alpha * beta  # [x,y] kg m^-2 s^-1
+    emit = np.where(emit_mask, emit, 0.0)
+    emit = np.maximum(emit, 0.0)
+
+    # --- split into dust bins via fixed Kok distribution --------------------
+    F_p = emit[:, :, np.newaxis] * np.asarray(settings.distr_dust)[np.newaxis, np.newaxis, :]
+    return F_p  # [x, y, n_dust] kg m^-2 s^-1
+
+
 def dust_emission_afwa(
     ustar,
     volsm,
@@ -790,105 +1286,109 @@ def dust_emission_afwa(
     dust_dsr, dust_soils : int   regional dataset selectors (default 0)
     erod_dri : np.ndarray [x, y, 3]   required when dust_dsr=1
     clay_nga, sand_nga : np.ndarray [x, y]   required when dust_soils=1
-    alpha, gamma, smtune, ustune : float   tuning constants (see header)
+    settings : AfwaSettings   source coefficients and the tuning constants (see header)
 
     Returns
     -------
     F_p : np.ndarray [x, y, n_dust]   dust emission flux [kg m^-2 s^-1]
+
+    Missing values (NaN, infinite or 1e30 or more) give one `AfwaInputWarning` that names each
+    input and its count of cells. An input counts only on the cells where the calculation uses
+    it: water cells, soil types 15, 16 and 18, and cells that the vegetation, erodibility,
+    roughness or snow mask blocks do not count. A missing mask input counts on the cells that the
+    other masks leave open. An option switch that is missing raises `ValueError`. The calculation
+    does not change.
     """
-    settings = AfwaSettings() if settings is None else settings
-    fields = locals().copy()
-    shape = np.shape(oro)
-    if np.shape(erod) != (*shape, 3):
-        raise ValueError("[dust_afwa] erod must have shape [x, y, 3]")
-    for name, value in (
-        ("ustar", ustar),
-        ("volsm", volsm),
-        ("airden", airden),
-        ("znt", znt),
-        ("snowh", snowh),
-        ("clay", clay),
-        ("sand", sand),
-        ("isltyp", isltyp),
-    ):
-        if np.shape(value) != shape:
-            raise ValueError(f"[dust_afwa] {name} shape must match oro")
-    chosen = (
-        ("erod_dri", erod_dri, (*shape, 3)) if dust_dsr == 1 else None,
-        ("clay_nga", clay_nga, shape) if dust_soils == 1 else None,
-        ("sand_nga", sand_nga, shape) if dust_soils == 1 else None,
-        ("vegfra", vegfra, shape) if dust_veg == 1 else None,
-        ("lai_vegmask", lai_vegmask, shape) if dust_veg == 2 else None,
-    )
-    for item in chosen:
-        if item is not None:
-            name, value, expected = item
-            if value is None or np.shape(value) != expected:
-                raise ValueError(
-                    f"[dust_afwa] selected option requires {name} with shape {expected}"
-                )
-    land = oro < 1.5
-    if not land.all():
-        flux = np.zeros((*oro.shape, NDUST))
-        if land.any():
-            flux[land] = dust_emission_afwa(**_afwa_land_fields(fields, land))[:, 0, :]
-        return flux
-    erod_eff, clay, sand = _afwa_surface_fields(
+    _check_cell_settings(settings, oro)
+    result = _dust_emission_afwa(
+        ustar,
+        volsm,
+        airden,
+        znt,
+        snowh,
         erod,
         clay,
         sand,
+        oro,
+        isltyp,
+        dust_veg,
+        vegfra,
+        lai_vegmask,
+        dust_smois,
+        sf_surface_physics,
         dust_dsr,
         erod_dri,
         dust_soils,
         clay_nga,
         sand_nga,
+        settings,
+    )
+    entries, _, _ = _missing_entries(
+        ustar,
+        volsm,
+        airden,
+        znt,
+        snowh,
+        erod,
+        clay,
+        sand,
+        oro,
+        isltyp,
         dust_veg,
         vegfra,
         lai_vegmask,
-        settings,
+        dust_dsr,
+        erod_dri,
+        dust_soils,
+        clay_nga,
+        sand_nga,
+        AfwaSettings() if settings is None else settings,
     )
-    _warn_land_inputs(erod, clay, sand, volsm)
+    _warn_missing(entries)
+    return result
 
-    us = (ustar * settings.ustune)[:, :, np.newaxis]
-    u_ts = _afwa_thresholds(volsm, clay, airden, isltyp, dust_smois, sf_surface_physics, settings)
 
-    # --- saltation surface-area weighting -----------------------------------
-    ds_rel = saltation_area_fraction(clay, sand, settings)  # [x,y,smx]
+def _driver_missing_entries(fields, settings, dust, rho_phy, dz8w, dt, u10, v10, emis, total):
+    """The `_warn_missing` entries of the driver: the flux inputs and the tracer inputs.
 
-    # --- emission mask: land, erodible, not too rough, snow-free ------------
-    emit_mask = land & (erod_eff > 0.0) & ~(znt > settings.znt_max) & ~(snowh > settings.snow_max)
-    non_erodible = np.isin(isltyp, settings.nonerodible_soil)
-    emit_mask = emit_mask & (~non_erodible)
-
-    # --- saltation flux per bin (MB95), only where u* > u_ts ----------------
-    can_salt = (us > u_ts) & emit_mask[:, :, np.newaxis]
-    # Inactive cells use a safe denominator; emitting cells retain the same arithmetic.
-    salt_us = np.where(can_salt, us, 1.0)
-    salt = np.where(
-        can_salt,
-        settings.cmb
-        * ds_rel
-        * (airden[:, :, np.newaxis] / GRAV)
-        * salt_us**3
-        * (1.0 + u_ts / salt_us)
-        * (1.0 - (u_ts**2) / (salt_us**2)),
-        0.0,
-    )  # [x,y,smx] kg m^-1 s^-1
-
-    # --- sandblasting efficiency beta (clay-driven, capped) -----------------
-    beta = np.minimum(
-        10.0 ** (settings.beta_clay * clay + settings.beta_offset), settings.betamax
-    )  # [x,y]
-
-    # --- total vertical (emitted) mass flux ---------------------------------
-    salt_total = salt.sum(axis=-1)  # [x,y] kg m^-1 s^-1
-    emit = salt_total * (erod_eff**settings.gamma) * settings.alpha * beta  # [x,y] kg m^-2 s^-1
-    emit = np.where(emit_mask, emit, 0.0)
-    emit = np.maximum(emit, 0.0)
-
-    # --- split into dust bins via fixed Kok distribution --------------------
-    F_p = emit[:, :, np.newaxis] * np.asarray(settings.distr_dust)[np.newaxis, np.newaxis, :]
-    return F_p  # [x, y, n_dust] kg m^-2 s^-1
+    The driver reads level 1 of the air and soil layer 1, and updates land cells only. The
+    diagnostics use the air density and the tracers at every level, over sea too. So `rho_phy`
+    and `dust` count on every cell, `dz8w`, `dt`, `emis_dust` and `tot_edust` on every land
+    cell, and `u10` and `v10` on the cells of the lofting diagnostic. `dustin` is only handed
+    back, or overwritten, so it is not an input of any calculation.
+    """
+    options = dict(
+        dust_veg=0,
+        vegfra=None,
+        lai_vegmask=None,
+        dust_dsr=0,
+        erod_dri=None,
+        dust_soils=0,
+        clay_nga=None,
+        sand_nga=None,
+    )
+    arguments = {
+        name: fields[name]
+        for name in ("ustar", "volsm", "airden", "znt", "snowh", "erod")
+        + ("clay", "sand", "oro", "isltyp")
+    }
+    arguments.update({name: fields.get(name, default) for name, default in options.items()})
+    entries, land, loft = _missing_entries(**arguments, settings=settings, driver=True)
+    entries = [
+        ("smois" if name == "volsm" else name, value, cells)
+        for name, value, cells in entries
+        if name != "airden"
+    ]
+    return entries + [
+        ("rho_phy", _flag(np.any(_is_missing(rho_phy), axis=1)), True),
+        ("dust", _flag(np.any(_is_missing(dust), axis=(1, 3))), True),
+        ("dz8w", dz8w, land),
+        ("dt", dt, land),
+        ("u10", u10, loft),
+        ("v10", v10, loft),
+        ("emis_dust", _flag(np.any(_is_missing(emis), axis=-1)), land),
+        ("tot_edust", total, land),
+    ]
 
 
 def afwa_dust_driver(
@@ -926,11 +1426,14 @@ def afwa_dust_driver(
     Diagnostics follow F L318-367, including every level over sea.
     """
     settings = AfwaSettings() if settings is None else settings
+    _check_switches(chem_opt=chem_opt)
+    if "oro" in fields:
+        _check_cell_settings(settings, fields["oro"])
     dz8w = np.asarray(dz8w)[:, 0, :]
     fields = dict(
         fields, airden=rho_phy[:, 0, :], volsm=np.asarray(smois)[:, 0, :], settings=settings
     )
-    flux = dust_emission_afwa(**fields)
+    flux = _dust_emission_afwa(**fields)
     land = fields["oro"] < 1.5
     updated = np.array(dust, dtype=float, copy=True)
     emitted = np.array(emis_dust, dtype=float, copy=True)
@@ -999,6 +1502,11 @@ def afwa_dust_driver(
         visibility[positive] = np.minimum(
             settings.visibility_scale / extinction[positive], 999999.0
         )
+    _warn_missing(
+        _driver_missing_entries(
+            fields, settings, dust, rho_phy, dz8w, dt, u10, v10, emis_dust, tot_edust
+        )
+    )
     return dict(
         flux=flux,
         dust=updated,

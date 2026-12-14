@@ -75,6 +75,11 @@ These are the arguments of `leung_dust_driver`.
 | `setup` | Output of `init_dust_vars()` (made from the settings if not given) | - | dict | constant |
 | `initial_value` | Fill value for lake patches and inactive patches | - | scalar | constant |
 
+Missing values (NaN, infinite, or a CESM fill value of 1e30 or more) give one `LeungInputWarning` that names each input and its count of cells, for example `missing values in: ustar (12 cells), pct_clay (3 cells)`.
+Only cells where the value is used count: emission inputs on cells that can emit (active, not a lake, land unit type 1 or 2), and `ustar`, `rhoa`, `forc_pbot`, `forc_t` and `ram1` on every active cell. `dust_emission` and `dust_dry_dep` give the same warning for their own arguments. The older warning for input outside the physical range looks only at active cells (emission inputs on cells that are not a lake) and skips missing values.
+The scheme has no ocean flag. Mark ocean cells with `patch_active=False`: the dust there is 0 and the cell gives no warning. A cell that is not marked counts as land. A `land_fraction` below 0.5 only multiplies the flux by 0.001 (the setting `coast_scale`), so it does not mask the ocean.
+The settings are checked when a `LeungSettings` is made, also by `dataclasses.replace`. A value that cannot give a meaningful result raises `ValueError` with the field, the value and the rule, for example `c_tune = -0.05: must not be negative`. Source fractions that do not sum to 1 give a `LeungInputWarning`, not an error.
+
 ## Outputs
 
 Destination is one of: MPAS-A state, MICM rate parameter, diagnostic.

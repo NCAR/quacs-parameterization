@@ -70,6 +70,10 @@ These are the arguments of `fengsha_dust_driver`, the CMAQ driver of the scheme.
 | `mpas` | True if `soim_vol` has a level axis (the code reads level 1). Default False. | bool | scalar | constant |
 | `settings` | Tunable source coefficients. See `tunable_names(Ls99Settings)`. The species table `spcfac` (shape `(species, 2)`) defaults to the 28-row CMAQ `dust_spc` table, `AERO_DATA.F:505-532`. `DUST_SPC_NAMES` gives the row names. | - | - | constant |
 
+Missing values (NaN, infinite, or a fill value of 1e30 or more) give one `DustInputWarning` that names each input and its count of cells, for example `missing values in: u10m (3 cells), layer_height (1 cell)`. A missing `jdate`, or a missing `soil_type` on a cell that can emit, stops with `ValueError`, because they pick a table row.
+The settings are checked when an `Ls99Settings` is made. An impossible value raises `ValueError` with the field, the value and the rule, for example `amen = -1.0: must not be negative`. Mass fractions that do not add up give a `DustInputWarning`.
+Mark water cells with `lwmask` 0: the flux and the soil type there are not read, so they can hold fill values, but `layer_height`, `jacobm`, `wmax_last`, `sd_ep_last`, `diagnostic_totals` and `sync_seconds` count on every cell.
+
 ## Outputs
 
 Destination is one of: MPAS-A state, MICM rate parameter, diagnostic.

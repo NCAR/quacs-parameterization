@@ -801,3 +801,719 @@ def test_driver_rejects_wrong_array_shape_with_value_error(single_cell, psd):
             single_cell["erod"],
             psd=psd,
         )
+
+
+# ===========================================================================
+# Missing-value warning, settings check and size-table (psd) check
+# ===========================================================================
+
+FILLS = (np.nan, np.inf, -np.inf, 1.0e30, 1.0e36, -1.0e36)
+
+
+def _two_cells():
+    """Two sandy, dry, windy cells that can both emit: a missing value on cell 0 counts 1 cell."""
+    soil = np.zeros((1, 2, N_SOIL))
+    soil[..., 0] = 1.0
+    return dict(
+        ustar=np.full((1, 2), 0.8),
+        gwet=np.full((1, 2), 0.02),
+        cf=np.full((1, 2), 5.0),
+        erod=np.full((1, 2, 3), 0.5),
+        soil_frac=soil,
+        rhoa=np.full((1, 2), 1.225),
+    )
+
+
+def _driver_cells():
+    """Driver arguments for two emitting cells, with 2 levels, 2 soil layers and 16 classes."""
+    soil = np.zeros((1, 16, 2))
+    soil[0, 0, :] = 1.0
+    soil[0, 12:, :] = 0.3  # classes 13-16 are not read
+    return dict(
+        dust=np.full((1, 2, 2, 5), 3.0),
+        rho_phy=np.full((1, 2, 2), 1.2),
+        dz8w=np.full((1, 2, 2), 10.0),
+        smois=np.full((1, 2, 2), 0.02),
+        ust=np.full((1, 2), 0.8),
+        isltyp=np.full((1, 2), 1),
+        vegfra=np.full((1, 2), 5.0),
+        dt=60.0,
+        emis_dust=np.full((1, 2, 5), 2.0),
+        soil_top_cat=soil,
+        erod=np.full((1, 2, 3), 0.5),
+    )
+
+
+def _call(function, **kwargs):
+    """Run `function`; return (result, the ShaoDustWarning messages)."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with np.errstate(all="ignore"):
+            result = function(**kwargs)
+    return result, [str(w.message) for w in caught if issubclass(w.category, ShaoDustWarning)]
+
+
+def _missing_messages(messages):
+    return [m for m in messages if m.startswith("missing values in")]
+
+
+def _at(array, index, value):
+    changed = np.array(array, dtype=float, copy=True)
+    changed[index] = value
+    return changed
+
+
+FLUX_INPUTS = {  # input -> index of the value to blank on cell 0
+    "ustar": (0, 0),
+    "gwet": (0, 0),
+    "cf": (0, 0),
+    "rhoa": (0, 0),
+    "erod": (0, 0, 1),
+    "soil_frac": (0, 0, 0),
+}
+
+
+@pytest.mark.parametrize("name", list(FLUX_INPUTS))
+def test_flux_function_names_a_missing_input_once_so_a_bad_map_is_not_silent(name, psd):
+    """The direct call of the flux function warns, one warning naming the input and the count."""
+    case = _two_cells()
+    baseline, quiet = _call(dust_emission_shao2011, psd=psd, **case)
+    assert quiet == []
+    result, messages = _call(
+        dust_emission_shao2011,
+        psd=psd,
+        **{**case, name: _at(case[name], FLUX_INPUTS[name], np.nan)},
+    )
+    assert len(messages) == 1
+    assert messages[0] == f"missing values in: {name} (1 cell)"
+    np.testing.assert_array_equal(result[0, 1], baseline[0, 1])  # the other cell is untouched
+    if name == "erod":
+        assert (result[0, 0] == 0.0).all()  # a missing erod stays "not a source", now said aloud
+    else:
+        assert np.isnan(result[0, 0]).all()
+
+
+@pytest.mark.parametrize(
+    ("name", "fill"),
+    [(n, f) for n in FLUX_INPUTS for f in FILLS if not (n == "gwet" and f < 0)],
+)
+def test_nan_infinity_and_fill_values_all_count_as_missing_with_one_warning(name, fill, psd):
+    """NaN, infinite and 1e30 or more are missing; an older warning must not repeat the value."""
+    case = _two_cells()
+    _, messages = _call(
+        dust_emission_shao2011,
+        psd=psd,
+        **{**case, name: _at(case[name], FLUX_INPUTS[name], fill)},
+    )
+    assert messages == [f"missing values in: {name} (1 cell)"]
+
+
+@pytest.mark.parametrize("fill", [-np.inf, -1.0e36])
+def test_negative_missing_moisture_on_an_emitting_cell_still_stops_in_h_c(fill, psd):
+    """The Fortran stop on w < 0 keeps its place and text; the missing check does not replace it."""
+    case = _two_cells()
+    with pytest.raises(ValueError, match="h_c"):
+        dust_emission_shao2011(psd=psd, **{**case, "gwet": _at(case["gwet"], (0, 0), fill)})
+
+
+def test_fill_value_1e36_is_missing_and_the_flux_follows_the_old_rule(psd):
+    """1e36 is the CESM and WRF fill. Moisture still caps at 1 and erod, soil_frac only gate."""
+    case = _two_cells()
+    baseline, _ = _call(dust_emission_shao2011, psd=psd, **case)
+    for name in ("erod", "soil_frac"):
+        result, messages = _call(
+            dust_emission_shao2011,
+            psd=psd,
+            **{**case, name: _at(case[name], FLUX_INPUTS[name], 1e36)},
+        )
+        assert messages == [f"missing values in: {name} (1 cell)"]
+        np.testing.assert_array_equal(result, baseline)  # erod size and soil weights are normalised
+    result, messages = _call(
+        dust_emission_shao2011, psd=psd, **{**case, "gwet": _at(case["gwet"], (0, 0), 1e36)}
+    )
+    wet, _ = _call(
+        dust_emission_shao2011, psd=psd, **{**case, "gwet": _at(case["gwet"], (0, 0), 1.0)}
+    )
+    assert messages == ["missing values in: gwet (1 cell)"]
+    np.testing.assert_array_equal(result, wet)
+
+
+def test_a_value_just_below_the_fill_limit_is_data_not_missing(psd):
+    case = _two_cells()
+    _, messages = _call(
+        dust_emission_shao2011, psd=psd, **{**case, "rhoa": _at(case["rhoa"], (0, 0), 1.0e29)}
+    )
+    assert _missing_messages(messages) == []
+
+
+def test_several_missing_inputs_share_one_warning_with_their_counts(psd):
+    case = _two_cells()
+    case["ustar"] = np.full((1, 2), np.nan)
+    case["cf"] = _at(case["cf"], (0, 1), np.nan)
+    _, messages = _call(dust_emission_shao2011, psd=psd, **case)
+    assert messages == ["missing values in: ustar (2 cells), cf (1 cell)"]
+
+
+def test_missing_values_on_water_cells_do_not_warn_so_a_land_mask_needs_no_fill_handling(psd):
+    """A cell with erod 0 is skipped as a whole: every other input may hold fill values there."""
+    baseline, _ = _call(dust_emission_shao2011, psd=psd, **_two_cells())
+    water = {"ustar": np.nan, "gwet": 1e36, "cf": np.nan, "rhoa": np.inf, "soil_frac": np.nan}
+    for name, fill in water.items():
+        case = _two_cells()
+        case["erod"][0, 0, :] = 0.0  # cell 0 is water
+        case[name] = _at(case[name], (0, 0), fill) if name != "soil_frac" else case[name]
+        if name == "soil_frac":
+            case[name] = _at(case[name], (0, 0, slice(None)), fill)
+        result, messages = _call(dust_emission_shao2011, psd=psd, **case)
+        assert messages == [], (name, messages)
+        assert (result[0, 0] == 0.0).all()
+        np.testing.assert_array_equal(result[0, 1], baseline[0, 1])
+
+
+def test_cells_without_any_soil_class_never_emit_so_their_inputs_are_not_counted(psd):
+    """erod above 0 but all soil fractions 0: nothing can emit, only the old soil warning fires."""
+    case = _two_cells()
+    case["soil_frac"][0, 0, :] = 0.0
+    case["ustar"] = _at(case["ustar"], (0, 0), np.nan)
+    case["gwet"] = _at(case["gwet"], (0, 0), np.nan)
+    _, messages = _call(dust_emission_shao2011, psd=psd, **case)
+    assert _missing_messages(messages) == []
+    assert any("all 12 soil fractions are zero" in m for m in messages)
+
+
+def test_missing_erod_counts_on_every_cell_because_it_decides_whether_a_cell_can_emit(psd):
+    case = _two_cells()
+    case["erod"] = _at(case["erod"], (0, 0, 0), np.nan)
+    case["erod"][0, 0, 1:] = 0.0
+    _, messages = _call(dust_emission_shao2011, psd=psd, **case)
+    assert messages == ["missing values in: erod (1 cell)"]
+
+
+@pytest.mark.parametrize("imod", [1, 2, 3])
+def test_missing_size_table_values_warn_only_where_the_class_and_imod_read_them(imod, psd):
+    """psd rows count on the cells that have the class. psd_m and psd_f are read by imod 1 and 2."""
+    case = _two_cells()
+    rows_used = ["dpsd_m", "dpsd_f", *(["psd_m", "psd_f"] if imod != 3 else [])]
+    for key in ("dpsd_m", "dpsd_f", "psd_m", "psd_f"):
+        for class_index, present in ((0, True), (5, False)):
+            table = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in psd.items()}
+            table[key][class_index, 10] = np.nan
+            _, messages = _call(dust_emission_shao2011, psd=table, imod=imod, **case)
+            expected = (
+                [f"missing values in: psd['{key}'] (2 cells)"]
+                if present and key in rows_used
+                else []
+            )
+            assert messages == expected, (imod, key, class_index)
+    table = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in psd.items()}
+    table["dm"][3] = np.nan
+    _, messages = _call(dust_emission_shao2011, psd=table, imod=imod, **case)
+    assert messages == ["missing values in: psd['dm'] (2 cells)"]
+
+
+@pytest.mark.parametrize("switch", ["sf_surface_physics", "imod"])
+@pytest.mark.parametrize("fill", [np.nan, np.inf, 1.0e36])
+def test_a_missing_switch_is_an_error_because_it_selects_a_formula_or_a_table(switch, fill, psd):
+    with pytest.raises(ValueError, match=switch if switch == "imod" else "sf_surface_physics"):
+        dust_emission_shao2011(psd=psd, **{switch: fill}, **_two_cells())
+
+
+DRIVER_INPUTS = {  # input -> index of the value to blank on cell 0 (first level, layer, class)
+    "ust": (0, 0),
+    "smois": (0, 0, 0),
+    "vegfra": (0, 0),
+    "isltyp": (0, 0),
+    "rho_phy": (0, 0, 0),
+    "dz8w": (0, 0, 0),
+    "dust": (0, 0, 0, 2),
+    "emis_dust": (0, 0, 3),
+    "soil_top_cat": (0, 0, 0),
+    "erod": (0, 0, 2),
+}
+
+
+@pytest.mark.parametrize("fill", [np.nan, 1.0e36])
+@pytest.mark.parametrize("name", list(DRIVER_INPUTS))
+def test_driver_names_a_missing_input_in_one_warning_not_two(name, fill, psd):
+    case = _driver_cells()
+    case[name] = _at(case[name], DRIVER_INPUTS[name], fill)
+    _, messages = _call(uoc_dust_driver, psd=psd, **case)
+    assert messages == [f"missing values in: {name} (1 cell)"]
+
+
+def test_driver_missing_time_step_counts_the_cells_that_use_it(psd):
+    case = {**_driver_cells(), "dt": np.nan}
+    _, messages = _call(uoc_dust_driver, psd=psd, **case)
+    assert messages == ["missing values in: dt (2 cells)"]
+
+
+def test_driver_missing_values_in_unread_levels_layers_and_classes_do_not_warn(psd):
+    """The driver reads level 1, soil layer 1 and soil classes 1 to 12 only."""
+    case = _driver_cells()
+    for name, index in (
+        ("dust", (0, 1, slice(None), slice(None))),
+        ("rho_phy", (0, 1, slice(None))),
+        ("dz8w", (0, 1, slice(None))),
+        ("smois", (0, 1, slice(None))),
+        ("soil_top_cat", (0, slice(12, 16), slice(None))),
+    ):
+        changed = _at(case[name], index, np.nan)
+        _, messages = _call(uoc_dust_driver, psd=psd, **{**case, name: changed})
+        assert messages == [], name
+
+
+def test_driver_missing_values_on_water_cells_do_not_warn_and_leave_the_cell_at_zero(psd):
+    case = _driver_cells()
+    case["erod"][0, 0, :] = 0.0  # cell 0 is water
+    for name, index in (
+        ("ust", (0, 0)),
+        ("smois", (0, 0, 0)),
+        ("vegfra", (0, 0)),
+        ("rho_phy", (0, 0, 0)),
+        ("dz8w", (0, 0, 0)),
+        ("dust", (0, 0, 0, slice(None))),
+        ("emis_dust", (0, 0, slice(None))),
+        ("soil_top_cat", (0, slice(None), 0)),
+        ("isltyp", (0, 0)),
+    ):
+        changed = _at(case[name], index, np.nan)
+        result, messages = _call(uoc_dust_driver, psd=psd, **{**case, name: changed})
+        assert messages == [], name
+        assert (result["emis_dust"][0, 0] == 0.0).all()
+
+
+def test_driver_missing_input_leaves_other_cells_and_the_number_unchanged(psd):
+    case = _driver_cells()
+    baseline, _ = _call(uoc_dust_driver, psd=psd, **case)
+    result, _ = _call(uoc_dust_driver, psd=psd, **{**case, "ust": _at(case["ust"], (0, 0), np.nan)})
+    np.testing.assert_array_equal(result["dust"][:, :, 1], baseline["dust"][:, :, 1])
+    for key in ("emis_dust", "smois_cor", "rough_cor", "ust_t_min"):
+        np.testing.assert_array_equal(result[key][0, 1], baseline[key][0, 1])
+    assert np.isnan(result["emis_dust"][0, 0]).all()
+
+
+@pytest.mark.parametrize("switch", ["sf_surface_physics", "imod"])
+def test_driver_missing_switch_is_an_error(switch, psd):
+    with pytest.raises(ValueError):
+        uoc_dust_driver(psd=psd, **{switch: np.nan}, **_driver_cells())
+
+
+def test_existing_value_warnings_keep_their_class_and_text(psd):
+    case = _two_cells()
+    _, messages = _call(
+        dust_emission_shao2011, psd=psd, **{**case, "gwet": _at(case["gwet"], (0, 0), 1.5)}
+    )
+    assert messages == ["[dust_shao2011] active moisture > 1 reset to 1"]
+    _, messages = _call(
+        dust_emission_shao2011, psd=psd, **{**case, "cf": _at(case["cf"], (0, 0), 120.0)}
+    )
+    assert messages == ["[dust_shao2011] active cover outside 0..100 percent or nonfinite"]
+    _, messages = _call(
+        dust_emission_shao2011, psd=psd, **{**case, "ustar": _at(case["ustar"], (0, 0), -0.5)}
+    )
+    assert messages == ["[dust_shao2011] active density or friction velocity is impossible"]
+
+
+# --- settings check ---------------------------------------------------------
+
+
+def _table_set(value, index, new):
+    array = np.array(value, dtype=float, copy=True)
+    array[index] = new
+    return array
+
+
+def _psd_table(which, index, new):
+    return _table_set(getattr(Shao2011Settings(), which), index, new)
+
+
+_D = Shao2011Settings()
+# field -> (bad values that must raise ValueError naming the field, one good non-default value)
+SETTING_CHECKS = {
+    "c_y": ((-1e-5, np.nan, np.inf), 2e-5),
+    "rhos": ((0.0, -1000.0, np.nan), 1200.0),
+    "phl": ((0.0, -30000.0, np.nan), 40000.0),
+    "rhop": ((0.0, -2650.0, np.nan), 2700.0),
+    "f_shao": ((-0.0123, np.nan), 0.02),
+    "gamma_shao": ((-1.65e-4, np.nan), 2e-4),
+    "c_white": ((-2.3, np.nan), 2.5),
+    "c_lambda": ((-0.35, np.nan), 0.4),
+    "raup_sig": ((0.0, -1.0, np.nan), 1.1),
+    "raup_m": ((0.0, -0.5, np.nan), 0.6),
+    "raup_beta": ((-200.0, np.nan), 150.0),
+    "cover_cap": ((-0.1, 1.0, 1.5, np.nan), 0.9),
+    "imax": ((0, -100, 110.0, np.nan), 120),
+    "jmax": ((0, -1, 5, 3.0, np.nan), 3),
+    "dref": ((0.0, -1000.0, np.nan), 900.0),
+    "phi_up": ((np.nan, -1.0, -2.0), 9.0),
+    "phi_lo": ((np.nan, 10.0, 11.0), -0.5),
+    "dcut": ((0.0, -20.0, np.nan), 25.0),
+    "dbin": (
+        (
+            (2.0, 3.6, 6.0, 12.0),
+            (20.0, 12.0, 6.0, 3.6, 2.0),
+            (2.0, 2.0, 6.0, 12.0, 20.0),
+            (-2.0, 3.6, 6.0, 12.0, 20.0),
+            (0.0, 3.6, 6.0, 12.0, 20.0),
+            (np.nan, 3.6, 6.0, 12.0, 20.0),
+        ),
+        (3.0, 5.0, 8.0, 12.0, 20.0),
+    ),
+    "wr_thr": (
+        (_table_set(_D.wr_thr, 0, -0.001), _table_set(_D.wr_thr, 3, np.nan), _D.wr_thr[:11]),
+        _table_set(_D.wr_thr, 0, 0.002),
+    ),
+    "noah_drysmc": (
+        (
+            _table_set(_D.noah_drysmc, 2, np.nan),
+            _table_set(_D.noah_drysmc, 2, np.inf),
+            _D.noah_drysmc[:11],
+        ),
+        _table_set(_D.noah_drysmc, 0, 0.02),
+    ),
+    "ruc_drysmc": (
+        (
+            _table_set(_D.ruc_drysmc, 2, np.nan),
+            _table_set(_D.ruc_drysmc, 2, np.inf),
+            _D.ruc_drysmc[:11],
+        ),
+        _table_set(_D.ruc_drysmc, 0, 0.004),
+    ),
+    "fecan_a": (
+        (_table_set(_D.fecan_a, 0, -1.0), _table_set(_D.fecan_a, 3, np.nan), _D.fecan_a[:11]),
+        _table_set(_D.fecan_a, 0, 22.0),
+    ),
+    "fecan_b": (
+        (_table_set(_D.fecan_b, 0, -0.68), _table_set(_D.fecan_b, 3, np.nan), (*_D.fecan_b, 0.5)),
+        _table_set(_D.fecan_b, 0, 0.7),
+    ),
+    "soil_psd_m": (
+        (
+            _psd_table("soil_psd_m", (0, 0, 0), -0.1),  # negative weight
+            _psd_table("soil_psd_m", (0, 0, 2), -0.1),  # negative sigma
+            _psd_table("soil_psd_m", (0, 0, 1), np.nan),
+            np.array(_D.soil_psd_m)[:11],  # 11 classes
+            np.array(_D.soil_psd_m)[:, :, :2],  # 2 numbers per mode
+            _psd_table("soil_psd_m", (0, slice(None), 0), 0.0),  # class 1 has no mode left
+        ),
+        _psd_table("soil_psd_m", (0, 0, 1), 3.7),
+    ),
+    "soil_psd_f": (
+        (
+            _psd_table("soil_psd_f", (0, 0, 0), -0.1),
+            _psd_table("soil_psd_f", (0, 0, 2), -0.1),
+            _psd_table("soil_psd_f", (0, 0, 1), np.inf),
+            np.array(_D.soil_psd_f)[:11],
+            np.array(_D.soil_psd_f)[:, :, :2],
+            _psd_table("soil_psd_f", (3, slice(None), 2), 0.0),
+        ),
+        _psd_table("soil_psd_f", (0, 0, 1), 3.7),
+    ),
+    "ghl_power": ((np.nan, np.inf), 2.0),
+    "sigma_scale": ((-12.0, np.nan), 13.0),
+    "sigma_slope": ((np.nan, np.inf), 15.0),
+    "impact_angle": ((np.nan, np.inf), 15.0),
+    "impact_wind": ((-10.0, np.nan), 11.0),
+    "impact_cubic": ((-7.5, np.nan), 8.0),
+}
+# Settings whose only impossible values are NaN and infinity, with the formula reason.
+NO_LIMIT = {
+    "ghl_power": "exponent of u* - u*t_min, which is above 0 where it is used; any real works",
+    "sigma_slope": "slope inside 1 + slope * zeta; the formula calculates with any slope",
+    "impact_angle": "argument of sin(2a) - 4 sin(a)^2; any finite angle gives a number",
+}
+# Settings where 0 is a valid way to switch a part off.
+ZERO_SWITCHES_OFF = {
+    "c_y": "no dust",
+    "c_lambda": "no roughness correction",
+    "raup_beta": "no roughness drag term",
+    "cover_cap": "cover ignored (cf capped at 0)",
+    "sigma_scale": "no bombardment",
+    "impact_wind": "no impact term",
+    "impact_cubic": "no cubic impact term",
+    "f_shao": "threshold 0",
+    "c_white": "no saltation",
+}
+
+
+def test_every_setting_has_a_check_entry_so_a_new_field_cannot_skip_the_check():
+    assert set(SETTING_CHECKS) == set(tunable_names(Shao2011Settings))
+    assert set(NO_LIMIT) <= set(SETTING_CHECKS)
+    assert set(shao._RULES) == set(tunable_names(Shao2011Settings))
+
+
+@pytest.mark.parametrize("name", tunable_names(Shao2011Settings))
+def test_impossible_setting_values_raise_with_the_name_so_a_bad_run_stops_at_the_start(name):
+    for bad in SETTING_CHECKS[name][0]:
+        with pytest.raises(ValueError, match=name):
+            replace(Shao2011Settings(), **{name: bad})
+        with pytest.raises(ValueError, match=name):
+            Shao2011Settings(**{name: bad})
+
+
+@pytest.mark.parametrize("name", tunable_names(Shao2011Settings))
+def test_a_good_non_default_setting_gives_no_warning_and_a_finite_flux(name, single_cell):
+    good = SETTING_CHECKS[name][1]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        settings = replace(Shao2011Settings(), **{name: good})
+        table = initialize(settings=settings)
+        flux = dust_emission_shao2011(**_shao_case(single_cell), psd=table, settings=settings)
+    assert np.isfinite(flux).all()
+
+
+def test_default_settings_give_no_warning_and_no_error():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        Shao2011Settings()
+        initialize()
+
+
+def test_settings_without_a_limit_accept_negative_values_for_the_stated_reason():
+    for name in NO_LIMIT:
+        assert NO_LIMIT[name]
+        replace(Shao2011Settings(), **{name: -1.0})
+
+
+def test_zero_is_allowed_where_it_switches_a_part_off():
+    for name in ZERO_SWITCHES_OFF:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            settings = replace(Shao2011Settings(), **{name: 0.0})
+            if name == "cover_cap":
+                assert initialize(settings=settings) is not None
+
+
+def test_array_settings_work_and_each_element_is_checked():
+    """Sensitivity runs give arrays; every rule must read all elements."""
+    arrays = {
+        "c_y": np.array([1e-5, 2e-5]),
+        "rhop": np.array([2600.0, 2700.0]),
+        "wr_thr": np.array(WR_THR) * 1.1,
+        "fecan_b": np.array(Shao2011Settings().fecan_b) * 1.1,
+        "dbin": np.array([3.0, 5.0, 8.0, 12.0, 20.0]),
+        "soil_psd_m": np.array(Shao2011Settings().soil_psd_m),
+    }
+    for name, value in arrays.items():
+        settings = replace(Shao2011Settings(), **{name: value})
+        initialize(settings=settings)
+    with pytest.raises(ValueError, match="c_y"):
+        replace(Shao2011Settings(), c_y=np.array([1e-5, -2e-5]))
+    with pytest.raises(ValueError, match="rhop"):
+        replace(Shao2011Settings(), rhop=np.array([2600.0, 0.0]))
+
+
+def test_array_and_tuple_forms_of_a_setting_give_the_same_flux(single_cell):
+    base = Shao2011Settings()
+    as_array = replace(
+        base,
+        dbin=np.array([3.0, 5.0, 8.0, 12.0, 20.0]),
+        soil_psd_m=np.array(base.soil_psd_m),
+        fecan_b=np.array(base.fecan_b),
+    )
+    as_tuple = replace(base, dbin=(3.0, 5.0, 8.0, 12.0, 20.0))
+    case = _shao_case(single_cell)
+    a = dust_emission_shao2011(**case, psd=initialize(settings=as_array), settings=as_array)
+    b = dust_emission_shao2011(**case, psd=initialize(settings=as_tuple), settings=as_tuple)
+    np.testing.assert_array_equal(a, b)
+
+
+def test_negative_noah_or_ruc_residual_moisture_warns_and_calculates_like_the_fortran():
+    """WRF reads these two tables from SOILPARM.TBL at run time, so a bad number only warns."""
+    for name in ("noah_drysmc", "ruc_drysmc"):
+        with pytest.warns(ShaoDustWarning, match="SOILPARM.TBL"):
+            settings = replace(
+                Shao2011Settings(), **{name: _table_set(getattr(_D, name), 0, -0.01)}
+            )
+        assert settings.__dict__[name][0] == -0.01
+
+
+def test_soil_weights_that_miss_the_source_sum_warn_but_the_flux_is_unchanged(single_cell):
+    """psd_create divides by the total, so doubling a class changes the sum and not the flux."""
+    doubled = np.array(Shao2011Settings().soil_psd_m)
+    doubled[2, :, 0] *= 2.0  # sandy loam, the class of this cell
+    with pytest.warns(ShaoDustWarning, match=r"soil_psd_m: .*class 3 \(sandy_loam\) sums to"):
+        settings = Shao2011Settings(soil_psd_m=doubled)
+    soil = np.zeros((1, 1, N_SOIL))
+    soil[0, 0, 2] = 1.0
+    case = {**_shao_case(single_cell), "soil_frac": soil}
+    tuned = dust_emission_shao2011(**case, psd=initialize(settings=settings), settings=settings)
+    stock = dust_emission_shao2011(**case, psd=initialize())
+    np.testing.assert_allclose(tuned, stock, rtol=1e-12, atol=0)
+
+
+def test_default_soil_weight_sums_that_are_not_one_stay_silent():
+    """silty_clay_loam and sandy_clay sum to 2.5 and 2.3 in the source; the default must not warn."""
+    sums = {name: sum(mode[0] for mode in SOIL_PSD_M[name]) for name in SOIL_CLASS_NAMES}
+    assert sums["silty_clay_loam"] > 2.0 and sums["sandy_clay"] > 2.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        Shao2011Settings()
+
+
+def test_jmax_must_not_exceed_the_modes_of_the_table_so_no_mode_is_silently_dropped():
+    with pytest.raises(ValueError, match="jmax"):
+        replace(Shao2011Settings(), jmax=5)
+
+
+def test_dcut_below_the_smallest_size_interval_stops_in_initialize():
+    with pytest.raises(ValueError, match="dcut"):
+        initialize(settings=replace(Shao2011Settings(), dcut=0.5))
+
+
+# --- size table (psd) and settings must agree --------------------------------
+
+SETUP_CHANGES = {
+    "imax": lambda s: 110,
+    "jmax": lambda s: 3,
+    "dref": lambda s: 900.0,
+    "phi_up": lambda s: 9.0,
+    "phi_lo": lambda s: -0.5,
+    "dcut": lambda s: 25.0,
+    "dbin": lambda s: (3.0, 3.6, 6.0, 12.0, 20.0),
+    "soil_psd_m": lambda s: _psd_table("soil_psd_m", (0, 0, 1), 3.7),
+    "soil_psd_f": lambda s: _psd_table("soil_psd_f", (0, 0, 1), 3.7),
+}
+
+
+def test_setup_settings_are_the_ones_initialize_reads():
+    assert set(shao.SETUP_SETTINGS) == set(SETUP_CHANGES)
+    assert set(initialize()["settings"]) == set(shao.SETUP_SETTINGS)
+
+
+@pytest.mark.parametrize("name", list(SETUP_CHANGES))
+def test_psd_from_other_settings_raises_and_names_the_setting_so_it_is_never_ignored(
+    name, single_cell, psd
+):
+    """The size table is built once; a changed setting that it uses would otherwise do nothing."""
+    changed = replace(Shao2011Settings(), **{name: SETUP_CHANGES[name](None)})
+    case = _shao_case(single_cell)
+    with pytest.raises(ValueError, match=rf"other settings \({name}\)"):
+        dust_emission_shao2011(**case, psd=psd, settings=changed)
+    with pytest.raises(ValueError, match=rf"other settings \({name}\)"):
+        uoc_dust_driver(**_driver_cells(), psd=psd, settings=changed)
+    fresh = initialize(settings=changed)  # a new table with the same settings is accepted
+    dust_emission_shao2011(**case, psd=fresh, settings=changed)
+
+
+def test_changed_dbin_with_the_old_psd_raises(single_cell, psd):
+    changed = replace(Shao2011Settings(), dbin=(3.0, 5.0, 8.0, 12.0, 20.0))
+    with pytest.raises(ValueError, match="dbin"):
+        dust_emission_shao2011(**_shao_case(single_cell), psd=psd, settings=changed)
+
+
+def test_psd_error_names_every_differing_setting_and_tells_how_to_fix_it(single_cell, psd):
+    changed = replace(Shao2011Settings(), dbin=(3.0, 5.0, 8.0, 12.0, 20.0), dcut=25.0)
+    with pytest.raises(
+        ValueError, match=r"\(dcut, dbin\): call initialize\(settings=\.\.\.\) again"
+    ):
+        dust_emission_shao2011(**_shao_case(single_cell), psd=psd, settings=changed)
+
+
+def test_psd_without_the_settings_record_is_used_as_given(single_cell, psd):
+    bare = {key: value for key, value in psd.items() if key != "settings"}
+    changed = replace(Shao2011Settings(), dbin=(3.0, 5.0, 8.0, 12.0, 20.0))
+    case = _shao_case(single_cell)
+    np.testing.assert_array_equal(
+        dust_emission_shao2011(**case, psd=bare, settings=changed),
+        dust_emission_shao2011(**case, psd=psd),
+    )
+
+
+def test_array_form_of_an_equal_setting_is_not_a_change(single_cell, psd):
+    same = replace(
+        Shao2011Settings(),
+        dbin=np.array(DBIN),
+        soil_psd_m=np.array(Shao2011Settings().soil_psd_m),
+        soil_psd_f=np.array(Shao2011Settings().soil_psd_f),
+    )
+    case = _shao_case(single_cell)
+    np.testing.assert_array_equal(
+        dust_emission_shao2011(**case, psd=psd, settings=same),
+        dust_emission_shao2011(**case, psd=psd),
+    )
+    table = initialize(settings=same)  # and the other way round: array-made table, default settings
+    dust_emission_shao2011(**case, psd=table)
+
+
+def test_driver_builds_its_own_psd_from_the_settings_when_none_is_given():
+    changed = replace(Shao2011Settings(), dbin=(3.0, 5.0, 8.0, 12.0, 20.0))
+    own, _ = _call(uoc_dust_driver, settings=changed, **_driver_cells())
+    given, _ = _call(
+        uoc_dust_driver, settings=changed, psd=initialize(settings=changed), **_driver_cells()
+    )
+    np.testing.assert_array_equal(own["emis_dust"], given["emis_dust"])
+
+
+def _reference_bins(table, settings, case, cuts):
+    """Bin fluxes from the size table alone, for one sandy cell and imod 3 (Zeng 2020 Eq. 4).
+
+    An interval belongs to the dust sum below a cut when its lower edge is below the cut and its
+    midpoint is at or below dcut. The per-interval flux is proportional to dpsd_m, so the bins
+    follow from cumulative sums; `bin_hi` is not used.
+    """
+    rho, ustar, wet, cover = (
+        case["rhoa"][0, 0],
+        case["ustar"][0, 0],
+        case["gwet"][0, 0],
+        case["cf"][0, 0] / 100.0,
+    )
+    dm, d, dm_in = table["dm"], table["d"], table["dpsd_m"][0]
+    u_t = (
+        roughness_correction_raupach(np.array(cover), settings)
+        * moisture_correction_fecan(np.array(wet), NOAH_DRYSMC[0], CC2ISL[0], settings)
+        * threshold_velocity_shao_lu(dm, settings.rhop / rho, rho, settings)
+    )
+    ghl = np.exp(-((ustar - u_t.min()) ** settings.ghl_power))
+    dpsds = ghl * dm_in + (1.0 - ghl) * table["dpsd_f"][0]
+    q = (1.0 - cover) * saltation_flux_white(u_t, ustar, rho, settings)
+    zeta = ustar * np.sqrt(settings.rhos / settings.phl)
+    sigma_m = settings.sigma_scale * zeta**2 * (1.0 + settings.sigma_slope * zeta)
+    scale = (1.0 - cover) * settings.c_y * (1.0 + sigma_m) * (q * dpsds).sum() * GRAV / ustar**2
+    per_interval = scale * dm_in
+    below_dcut = dm <= settings.dcut
+    cumulative = [per_interval[(d[:-1] < cut) & below_dcut].sum() for cut in cuts]
+    return np.diff([0.0, *cumulative])
+
+
+@pytest.mark.parametrize(
+    "dbin",
+    [(3.0, 5.0, 8.0, 12.0, 20.0), (2.0, 3.6, 6.0, 8.0, 10.0), (1.5, 2.5, 4.0, 7.0, 15.0)],
+)
+def test_changed_dbin_with_a_new_psd_moves_the_split_and_the_bins_follow_the_size_table(
+    dbin, single_cell
+):
+    """The bin edges set which size intervals go to which bin; the sum below the top edge is
+    the sum of the intervals below it, taken here from the size table without `bin_hi`."""
+    case = _shao_case(single_cell)
+    default = Shao2011Settings()
+    base = dust_emission_shao2011(**case, psd=initialize())
+    settings = replace(default, dbin=dbin)
+    table = initialize(settings=settings)
+    split = dust_emission_shao2011(**case, psd=table, settings=settings)
+    assert not np.allclose(split, base, rtol=1e-3, atol=0.0)  # the split between bins moved
+    expected = _reference_bins(table, settings, case, dbin)
+    np.testing.assert_allclose(split.ravel(), expected, rtol=1e-12)
+    np.testing.assert_allclose(split.sum(), expected.sum(), rtol=1e-12)
+    if dbin[-1] == default.dbin[-1]:
+        np.testing.assert_allclose(split.sum(), base.sum(), rtol=1e-12)  # same total, new split
+
+
+def test_readme_usage_example_runs_and_gives_five_positive_bins():
+    """The README example is part of the contract: it must run as written."""
+    from pathlib import Path
+
+    text = (Path(shao.__file__).parent / "README.md").read_text()
+    code = text.split("```python\n", 1)[1].split("```", 1)[0]
+    namespace = {}
+    exec(compile(code, "README.md", "exec"), namespace)  # noqa: S102
+    assert namespace["F_p"].shape == (1, 1, 5)
+    assert (namespace["F_p"] > 0).all()
+
+
+def test_a_negative_fill_part_of_an_active_erod_gives_only_the_missing_warning(psd):
+    """erod [2e36, -1e36, 0] sums above 0: the cell is active, and its fill part is not 'negative'."""
+    case = _two_cells()
+    case["erod"][0, 0] = [2.0e36, -1.0e36, 0.0]
+    _, messages = _call(dust_emission_shao2011, psd=psd, **case)
+    assert messages == ["missing values in: erod (1 cell)"]

@@ -140,6 +140,7 @@ rate * area * dt / (-(p8w2-p8w1) * area / GRAV) (F:116,363).
 
 from __future__ import annotations
 
+import contextvars
 import math
 import warnings
 from dataclasses import dataclass, field, fields
@@ -155,7 +156,8 @@ CON_RD = 287.05  # physcons.F90:67, con_rd [J/kg/K]
 
 
 class FengshaRRFSWarning(UserWarning):
-    """Unusual values passed through the pinned Fortran calculation."""
+    """Unusual values passed through the pinned Fortran calculation: missing input, input
+    outside its physical range, or a namelist number the Fortran runs with but cannot mean."""
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +238,172 @@ ZNT_MAX, SNOW_MAX = 0.2, 0.0
 REMAP_FINE, REMAP_COARSE = 0.286, 0.714
 EPSILC = 1.0e-12  # rrfs_smoke_config.F90:17  tracer floor [ug/kg]
 DUST_CAP, COARSE_PM_CAP = 200.0, 5000.0  # W:589, W:590 [ug/kg]
+
+
+# ---------------------------------------------------------------------------
+# Settings check. Run when a settings object is made (also by dataclasses.replace).
+# ---------------------------------------------------------------------------
+# Rule of each setting, read from the formula that uses it:
+#   any         finite number; no other limit (an offset, slope or exponent can be negative)
+#   nonneg      0 or more: a scale factor on the flux, a threshold or a tracer (0 turns it off)
+#   positive    above 0: a size, density, temperature or a divisor, logarithm or root
+#   above_one   above 1: a geometric standard deviation
+#   radii       five bin radii above 0, increasing
+#   lower, upper  five bin edges above 0, increasing; each lower edge is below its upper edge
+#   codes       a list of whole numbers (soil type codes)
+# The Fortran user sets five numbers in the RRFS namelist: alpha, gamma, moist_opt, dry_factor
+# and moist_corr. The Fortran calculates with any value of them, so a value that cannot be meant
+# gives a `FengshaRRFSWarning` and the calculation goes on as the Fortran does. These are
+#   nonneg_warn   0 or more (gamma, dry_factor, moist_corr)
+#   option        1 (Fecan) or 2 (Shao); the Fortran runs Shao for any value other than 1
+# The two remap fractions `remap_fine` and `remap_coarse` split the second bin (F:369-370) and
+# add to 1 in the source. A sum other than 1 gives a warning, not an error.
+# `alpha` is `any` here: a negative alpha keeps its own warning at the call, as before. Every
+# other setting is a constant that the Fortran fixes in the code, so a bad value raises ValueError.
+_RULES = {
+    "reff_dust": "radii",
+    "lo_dust": "lower",
+    "up_dust": "upper",
+    "mmd_dust": "positive",
+    "gsd_dust": "above_one",
+    "lambda_dust": "positive",
+    "cv": "positive",
+    "alpha": "any",
+    "gamma": "nonneg_warn",
+    "kvhmax": "nonneg",
+    "moist_opt": "option",
+    "dry_factor": "nonneg_warn",
+    "moist_corr": "nonneg_warn",
+    "rhow": "positive",
+    "rho_dry": "positive",
+    "sat_base": "any",
+    "sat_sand": "any",
+    "fecan_clay_a": "any",
+    "fecan_clay_b": "any",
+    "fecan_scale": "nonneg",
+    "fecan_power": "any",
+    "shao_cutoff": "any",
+    "shao_low": "any",
+    "shao_high": "any",
+    "shao_offset": "any",
+    "ratio_cutoff": "positive",
+    "ratio_clay": "any",
+    "ratio_offset": "any",
+    "frozen_temp_k": "positive",
+    "znt_max": "positive",
+    "snow_max": "any",
+    "nonerodible_soiltypes": "codes",
+    "remap_fine": "nonneg",
+    "remap_coarse": "nonneg",
+    "epsilc": "nonneg",
+    "dust_cap": "nonneg",
+    "coarse_pm_cap": "nonneg",
+}
+FRACTION_SUM_TOLERANCE = 1.0e-6
+_RULE_TEXT = {
+    "any": "must be a finite number",
+    "nonneg": "must not be negative",
+    "nonneg_warn": "must not be negative",
+    "positive": "must be positive",
+    "above_one": "must be above 1",
+}
+
+
+def _as_numbers(name, value):
+    try:
+        return np.asarray(value, dtype=float)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} = {value!r}: must be a number") from None
+
+
+def _check_number(name, value, rule, each=False):
+    """Raise ValueError unless every element of `value` obeys `rule`."""
+    a = _as_numbers(name, value)
+    if not np.all(np.isfinite(a)):
+        raise ValueError(f"{name} = {value!r}: must be finite (not NaN or infinite)")
+    good = {
+        "any": True,
+        "nonneg": np.all(a >= 0.0),
+        "positive": np.all(a > 0.0),
+        "above_one": np.all(a > 1.0),
+    }[rule]
+    if not good:
+        raise ValueError(
+            f"{name} = {value!r}: " + ("each value " if each else "") + _RULE_TEXT[rule]
+        )
+    return a
+
+
+def _plain(value):
+    """The value as plain Python numbers for a message (the defaults hold numpy numbers)."""
+    try:
+        return np.asarray(value, dtype=float).tolist()
+    except (TypeError, ValueError):
+        return value
+
+
+def _check_bins(name, value):
+    """Five numbers above 0 that increase (the five dust bins of the driver)."""
+    a = _as_numbers(name, value)
+    if a.ndim != 1 or a.size != N_BINS:
+        raise ValueError(f"{name} = {_plain(value)!r}: must be a list of {N_BINS} numbers")
+    _check_number(name, _plain(value), "positive", each=True)
+    if not np.all(np.diff(a) > 0.0):
+        raise ValueError(f"{name} = {_plain(value)!r}: values must increase from bin to bin")
+    return a
+
+
+def _check_settings(s):
+    """Raise ValueError for a constant that cannot give a meaningful result (see `_RULES`).
+
+    A namelist number that the Fortran runs with gives a `FengshaRRFSWarning` instead.
+    """
+    notes = []
+    for name, rule in _RULES.items():
+        value = getattr(s, name)
+        if rule in ("radii", "lower", "upper"):
+            continue
+        if rule == "codes":
+            a = _as_numbers(name, value)
+            if a.ndim != 1 or not np.all(np.isfinite(a)) or not np.all(a == np.floor(a)):
+                raise ValueError(f"{name} = {value!r}: must be a list of whole numbers")
+        elif rule == "option":
+            a = _check_number(name, value, "any")
+            if not np.all(np.isin(a, (1, 2))):
+                notes.append(
+                    f"{name} = {value!r}: must be 1 (Fecan) or 2 (Shao); the Fortran runs the "
+                    "Shao formula for any value other than 1"
+                )
+        elif rule == "nonneg_warn":
+            a = _check_number(name, value, "any")
+            if np.any(a < 0.0):
+                notes.append(
+                    f"{name} = {value!r}: {_RULE_TEXT[rule]}; the Fortran runs with it and "
+                    "so does this code"
+                )
+        else:
+            _check_number(name, value, rule)
+    _check_bins("reff_dust", s.reff_dust)
+    lower = _check_bins("lo_dust", s.lo_dust)
+    upper = _check_bins("up_dust", s.up_dust)
+    if not np.all(lower < upper):
+        raise ValueError(f"lo_dust = {_plain(s.lo_dust)!r}: each lower edge must be below up_dust")
+    for sand in (0.0, 1.0):
+        saturation = np.asarray(s.sat_base) - np.asarray(s.sat_sand) * sand
+        if np.all(1.0 - saturation > 0.0):
+            continue
+        raise ValueError(
+            f"sat_base = {s.sat_base!r}, sat_sand = {s.sat_sand!r}: sat_base - sat_sand * sand "
+            "must stay below 1 for sand 0 to 1 (it divides the moisture conversion)"
+        )
+    split = np.asarray(s.remap_fine) + np.asarray(s.remap_coarse)
+    if np.any(np.abs(split - 1.0) > FRACTION_SUM_TOLERANCE):
+        notes.append(
+            f"remap_fine + remap_coarse = {_plain(split)!r}, not 1: the remap of the second bin "
+            "gains or loses dust mass"
+        )
+    for note in notes:
+        warnings.warn(note, FengshaRRFSWarning, stacklevel=4)
 
 
 @dataclass(frozen=True)
@@ -357,6 +525,7 @@ class RrfsSettings:
     )
 
     def __post_init__(self):
+        _check_settings(self)
         for name in ("reff_dust", "lo_dust", "up_dust"):
             value = getattr(self, name)
             if isinstance(value, np.ndarray):
@@ -367,6 +536,43 @@ class RrfsSettings:
 
 def tunable_names(settings_class):
     return tuple(item.name for item in fields(settings_class))
+
+
+MISSING_LIMIT = 1.0e30  # a value of this size or more is a fill value (CESM uses 1e36)
+
+
+def _is_missing(x):
+    """True where a value is NaN, infinite or a fill value (absolute value 1e30 or more)."""
+    try:
+        a = np.asarray(x, dtype=float)
+    except (TypeError, ValueError):
+        return np.zeros(np.shape(x), dtype=bool)
+    with np.errstate(invalid="ignore"):
+        return ~np.isfinite(a) | (np.abs(a) >= MISSING_LIMIT)
+
+
+def _warn_missing(entries, stacklevel=3):
+    """One `FengshaRRFSWarning` that names each input with missing values.
+
+    `entries` is a list of `(name, values, cells)` or `(name, values, cells, True)`. A value
+    counts only on the cells where the calculation uses it. With the fourth item True the last
+    axis of `values` holds the bins or layers, and a cell counts when any of them is missing.
+    An entry whose values are None is skipped.
+    """
+    found = []
+    for name, values, cells, *reduce in entries:
+        if values is None:
+            continue
+        miss = _is_missing(values)
+        if reduce and reduce[0]:
+            miss = np.any(miss, axis=-1)
+        count = int(np.count_nonzero(miss & cells))
+        if count:
+            found.append(f"{name} ({count} {'cell' if count == 1 else 'cells'})")
+    if found:
+        warnings.warn(
+            "missing values in: " + ", ".join(found), FengshaRRFSWarning, stacklevel=stacklevel
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -536,6 +742,31 @@ def _calculated_cells(isltyp, stemp, znt, snowh, xland, rdrag, settings=None):
     )
 
 
+def _may_emit(isltyp, stemp, znt, snowh, xland, rdrag, settings=None, gaps=None):
+    """Cells that emit unless a missing value closes them (the cells where an input counts).
+
+    A gate decides if a cell can emit: land, roughness, snow, frozen soil, soil type, drag.
+    Each gate here is open when its test passes or when its value is missing, so that a cell
+    closed by one valid gate does not count and a gap in a gate input counts. `gaps` names the
+    arrays to test for a gap when they differ from the arguments (the host arrays of
+    `rrfs_dust_step`, before the unit change).
+    """
+    settings = RrfsSettings() if settings is None else settings
+    gaps = {} if gaps is None else gaps
+
+    def gate(name, passes, values):
+        return np.asarray(passes) | _is_missing(gaps.get(name, values))
+
+    return (
+        gate("xland", np.asarray(xland) < 1.5, xland)
+        & gate("znt", np.asarray(znt) <= settings.znt_max, znt)
+        & gate("snowh", np.asarray(snowh) <= settings.snow_max, snowh)
+        & gate("stemp", np.asarray(stemp) >= settings.frozen_temp_k, stemp)
+        & gate("isltyp", ~np.isin(isltyp, settings.nonerodible_soiltypes), isltyp)
+        & gate("rdrag", np.asarray(rdrag) > 0.0, rdrag)
+    )
+
+
 # ---------------------------------------------------------------------------
 # Core parameterization: called at every model time step
 # ---------------------------------------------------------------------------
@@ -579,19 +810,68 @@ def dust_emission(
     Returns
     -------
     F_p : np.ndarray [x, y, n_bins]   dust emission flux [kg m^-2 s^-1]
+
+    Missing values (NaN, infinite or 1e30 or more) give one `FengshaRRFSWarning` that names each
+    argument and its count of cells. A value counts only on the cells that can emit: land
+    (`xland` below 1.5), roughness, snow, soil temperature, soil type and drag pass the gates, or
+    a gap in the gate value itself decides. The calculation does not change.
     """
+    settings = RrfsSettings() if settings is None else settings
+    cells = _may_emit(isltyp, stemp, znt, snowh, xland, rdrag, settings)
+    _warn_missing(
+        [
+            ("ustar", ustar, cells),
+            ("slc", slc, cells),
+            ("rho_a", rho_a, cells),
+            ("clay", clay, cells),
+            ("sand", sand, cells),
+            ("ssm", ssm, cells),
+            ("rdrag", rdrag, cells),
+            ("uthrs", uthrs, cells),
+            ("isltyp", isltyp, cells),
+            ("stemp", stemp, cells),
+            ("znt", znt, cells),
+            ("snowh", snowh, cells),
+            ("xland", xland, cells),
+        ]
+    )
+    return _dust_emission(
+        ustar, slc, rho_a, clay, sand, ssm, rdrag, uthrs, isltyp, stemp, znt, snowh, xland, settings
+    )
+
+
+def _dust_emission(
+    ustar,
+    slc,
+    rho_a,
+    clay,
+    sand,
+    ssm,
+    rdrag,
+    uthrs,
+    isltyp,
+    stemp,
+    znt,
+    snowh,
+    xland,
+    settings=None,
+):
+    """The flux of `dust_emission` without the missing value warning (the driver warns once)."""
     settings = RrfsSettings() if settings is None else settings
     ustar = np.asarray(ustar, dtype=float)
     mask = _calculated_cells(isltyp, stemp, znt, snowh, xland, rdrag, settings)
     slc_eff = settings.moist_corr * np.asarray(slc, dtype=float)  # F:182, soil layer 2
+    # A missing value is not out of range: its own warning names it.
     for name, value in [("clay", clay), ("sand", sand), ("ssm", ssm)]:
-        if np.any(mask & ((np.asarray(value) < 0) | (np.asarray(value) > 1))):
-            warnings.warn(f"{name} outside [0, 1]", FengshaRRFSWarning, stacklevel=2)
-    if np.any(mask & ((np.asarray(clay) + np.asarray(sand)) > 1)):
-        warnings.warn("computed silt is negative", FengshaRRFSWarning, stacklevel=2)
+        outside = (np.asarray(value) < 0) | (np.asarray(value) > 1)
+        if np.any(mask & outside & ~_is_missing(value)):
+            warnings.warn(f"{name} outside [0, 1]", FengshaRRFSWarning, stacklevel=3)
+    silt_gone = (np.asarray(clay) + np.asarray(sand)) > 1
+    if np.any(mask & silt_gone & ~_is_missing(clay) & ~_is_missing(sand)):
+        warnings.warn("computed silt is negative", FengshaRRFSWarning, stacklevel=3)
     if np.any(mask & (np.asarray(settings.alpha) < 0)):
         warnings.warn(
-            "negative alpha gives negative source before clamp", FengshaRRFSWarning, stacklevel=2
+            "negative alpha gives negative source before clamp", FengshaRRFSWarning, stacklevel=3
         )
 
     # --- moisture threshold correction h -----------------------------------
@@ -627,6 +907,10 @@ class FengshaRRFSResult(NamedTuple):
     emis_dust: np.ndarray
 
 
+# `rrfs_dust_step` warns once with the host names, so the driver it calls keeps quiet.
+_step_warns = contextvars.ContextVar("_step_warns", default=False)
+
+
 def fengsha_rrfs_driver(
     ustar,
     slc,
@@ -653,10 +937,41 @@ def fengsha_rrfs_driver(
 
     ``dust`` is the initial five tracer values in ug/kg. In active cells
     the source updates kg/kg, applies the RRFS remap, then converts back.
+
+    Missing values (NaN, infinite or 1e30 or more) give one ``FengshaRRFSWarning`` that names
+    each input and its count of cells. Inputs of the flux, ``p``, ``temperature``, ``p8w1``,
+    ``p8w2``, ``area`` and ``dt`` count on the cells that can emit (see ``dust_emission``). The
+    tracer array ``dust`` counts on every cell, because the driver returns it for every cell.
+    The calculation does not change. Mark water cells with ``xland`` 2 (the gate is ``xland < 1.5``).
     """
     settings = RrfsSettings() if settings is None else settings
+    if not _step_warns.get():
+        cells = _may_emit(isltyp, stemp, znt, snowh, xland, rdrag, settings)
+        _warn_missing(
+            [
+                ("ustar", ustar, cells),
+                ("slc", slc, cells),
+                ("clay", clay, cells),
+                ("sand", sand, cells),
+                ("ssm", ssm, cells),
+                ("rdrag", rdrag, cells),
+                ("uthrs", uthrs, cells),
+                ("isltyp", isltyp, cells),
+                ("stemp", stemp, cells),
+                ("znt", znt, cells),
+                ("snowh", snowh, cells),
+                ("xland", xland, cells),
+                ("p", p, cells),
+                ("temperature", temperature, cells),
+                ("p8w1", p8w1, cells),
+                ("p8w2", p8w2, cells),
+                ("area", area, cells),
+                ("dt", dt, cells),
+                ("dust", dust, np.ones_like(cells), True),
+            ]
+        )
     rho_a = np.asarray(p) / (CON_RD * np.asarray(temperature))  # W:889
-    rate = dust_emission(
+    rate = _dust_emission(
         ustar, slc, rho_a, clay, sand, ssm, rdrag, uthrs, isltyp, stemp, znt, snowh, xland, settings
     )
     bems = rate * 1.0e9  # F:366
@@ -681,6 +996,9 @@ def select_month(dust12m, month):
     ssm and threshold (W:818-822, ``.meta`` 593-600). ``month`` is the
     calendar month 1-12, ``jdate(2)`` in the wrapper (W:298).
     """
+    if np.any(_is_missing(month)):
+        # The month picks the column of dust12m, so a gap has no result to warn about.
+        raise ValueError(f"month must be 1-12, got {month!r}")
     month = int(month)
     if not 1 <= month <= 12:
         # The Fortran has no check here; a month outside 1-12 indexes past the array.
@@ -730,32 +1048,81 @@ def rrfs_dust_step(
     become the five bins as in W:796,1066-1067 (bins 1 and 5 floored at epsilc,
     bins 2-4 zero). After the step the two tracers return with the floor and
     caps of W:589-590.
+
+    Missing values (NaN, infinite or 1e30 or more) give one ``FengshaRRFSWarning`` that names
+    each host input and its count of cells: ``dust12m[clay]``, ``dust12m[rdrag]`` and so on for
+    the selected month, ``zorl``, ``snow``, ``land``, ``smc`` (layer 2), ``tslb`` (layer 1),
+    ``pr3d`` (first two edges), ``prl3d`` and ``tk3d`` (layer 1), ``ustar``, ``garea``,
+    ``soiltyp`` and ``dt``. They count on the cells that can emit (see ``dust_emission``).
+    ``dust`` and ``coarse_pm`` count on every cell, because the step returns them for every
+    cell (on a cell that emits the remap replaces bin 5, so a gap in ``coarse_pm`` there changes
+    nothing, but it still counts). A missing ``month`` stops with ``ValueError``: it picks the
+    column of ``dust12m``. The calculation does not change. Mark water cells with ``land`` 2.
     """
     settings = RrfsSettings() if settings is None else settings
     soil = select_month(dust12m, month)  # W:298,818-822
+    cells = _may_emit(
+        soiltyp,
+        np.asarray(tslb)[..., 0],
+        np.asarray(zorl) * 0.01,
+        np.asarray(snow) * 0.001,
+        np.asarray(land, dtype=float),
+        soil["rdrag"],
+        settings,
+        gaps={
+            "xland": land,
+            "znt": zorl,
+            "snowh": snow,
+            "stemp": np.asarray(tslb)[..., 0],
+            "isltyp": soiltyp,
+        },
+    )
+    _warn_missing(
+        [
+            *[(f"dust12m[{name}]", soil[name], cells) for name in DUST12M_FIELDS],
+            ("zorl", zorl, cells),
+            ("snow", snow, cells),
+            ("land", land, cells),
+            ("smc", np.asarray(smc)[..., 1], cells),
+            ("tslb", np.asarray(tslb)[..., 0], cells),
+            ("pr3d", np.asarray(pr3d)[..., :2], cells, True),
+            ("prl3d", np.asarray(prl3d)[..., 0], cells),
+            ("tk3d", np.asarray(tk3d)[..., 0], cells),
+            ("ustar", ustar, cells),
+            ("garea", garea, cells),
+            ("soiltyp", soiltyp, cells),
+            ("dt", dt, cells),
+            ("dust", dust, np.ones_like(cells)),
+            ("coarse_pm", coarse_pm, np.ones_like(cells)),
+        ]
+    )
     dust = np.asarray(dust, dtype=float)
     coarse_pm = np.asarray(coarse_pm, dtype=float)
     bins = np.zeros(dust.shape + (N_BINS,))  # W:796 chem = 0
     bins[..., 0] = np.maximum(settings.epsilc, dust)  # W:1066
     bins[..., 4] = np.maximum(settings.epsilc, coarse_pm)  # W:1067, p_dust_5 = p_coarse_pm
-    out = fengsha_rrfs_driver(
-        **soil,
-        ustar=ustar,
-        slc=np.asarray(smc)[..., 1],
-        stemp=np.asarray(tslb)[..., 0],
-        znt=np.asarray(zorl) * 0.01,  # W:814
-        snowh=np.asarray(snow) * 0.001,
-        xland=np.asarray(land, dtype=float),  # W:810,817
-        p8w1=np.asarray(pr3d)[..., 0],
-        p8w2=np.asarray(pr3d)[..., 1],
-        p=np.asarray(prl3d)[..., 0],
-        temperature=np.asarray(tk3d)[..., 0],
-        area=garea,
-        isltyp=soiltyp,
-        dt=dt,
-        dust=bins,
-        settings=settings,
-    )
+    quiet = _step_warns.set(True)  # this call warned with the host names
+    try:
+        out = fengsha_rrfs_driver(
+            **soil,
+            ustar=ustar,
+            slc=np.asarray(smc)[..., 1],
+            stemp=np.asarray(tslb)[..., 0],
+            znt=np.asarray(zorl) * 0.01,  # W:814
+            snowh=np.asarray(snow) * 0.001,
+            xland=np.asarray(land, dtype=float),  # W:810,817
+            p8w1=np.asarray(pr3d)[..., 0],
+            p8w2=np.asarray(pr3d)[..., 1],
+            p=np.asarray(prl3d)[..., 0],
+            temperature=np.asarray(tk3d)[..., 0],
+            area=garea,
+            isltyp=soiltyp,
+            dt=dt,
+            dust=bins,
+            settings=settings,
+        )
+    finally:
+        _step_warns.reset(quiet)
     new_dust = np.minimum(settings.dust_cap, np.maximum(settings.epsilc, out.dust[..., 0]))  # W:589
     new_coarse = np.minimum(
         settings.coarse_pm_cap, np.maximum(settings.epsilc, out.dust[..., 4])

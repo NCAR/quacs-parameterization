@@ -1,6 +1,7 @@
 """AFWA dust emission. See README.md for inputs and outputs."""
 
 from .afwa import (
+    AfwaInputWarning,
     AfwaSettings,
     afwa_dust_driver,
     dust_emission_afwa,
@@ -11,6 +12,7 @@ from .afwa import (
 )
 
 __all__ = [
+    "AfwaInputWarning",
     "AfwaSettings",
     "afwa_dust_driver",
     "dust_emission_afwa",

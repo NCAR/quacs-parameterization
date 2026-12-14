@@ -138,6 +138,10 @@ Configurable:
     imod: 1 (Shao 2001), 2 (Shao 2004), or 3 (Shao 2011; default).
     The White saltation constant c (default 2.3) and the soil/particle
     constants are module-level and source-pinned.
+    The settings are checked when the settings object is made (ValueError for an
+    impossible value). The size table `psd` from initialize() keeps the settings
+    that made it; after a change of imax, jmax, dref, phi_up, phi_lo, dcut, dbin,
+    soil_psd_m or soil_psd_f, call initialize(settings=...) again.
 
 Output:
     F_p : np.ndarray [x, y, n_bins]   surface emission flux [kg m^-2 s^-1]
@@ -180,7 +184,7 @@ GRAV = 9.81  # m/s^2
 
 
 class ShaoDustWarning(UserWarning):
-    """Warnings for active UoC dust cells with unusual inputs or diagnostics."""
+    """Missing input, other unusual input on active UoC dust cells, or unusual diagnostics."""
 
 
 # Emission coefficient (qf03.F L130: cys = 0.00001)
@@ -422,6 +426,228 @@ SOIL_PSD_F = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Settings check. Run when a settings object is made (also by dataclasses.replace).
+# ---------------------------------------------------------------------------
+# Constants that the Fortran fixes in the code: an impossible value raises ValueError. The WRF
+# namelist offers only `dust_opt`, `dust_schme` (the argument `imod` here) and
+# `sf_surface_physics`, so no setting here is a namelist number. The two tables `noah_drysmc` and
+# `ruc_drysmc` are read from SOILPARM.TBL at run time, so a negative value gives a warning and the
+# calculation goes on as in the Fortran. Rule of each setting, read from the formula that uses it:
+#   any        finite number; no other limit (an offset, slope or exponent can be negative)
+#   nonneg     0 or more: a scale factor on the flux or the threshold (0 turns the part off)
+#   positive   above 0: a size, density, pressure, or a divisor, root or logarithm
+#   count      integer above 0
+#   below_one  0 or more and below 1: a cover fraction, since ln(1 - cover) is taken
+#   edges      5 increasing positive diameters (dbin)
+#   table      12 numbers, one per soil class, each obeying the rule in `_TABLE_RULE`
+#   table_warn 12 numbers; negative values only warn (SOILPARM.TBL)
+#   modes      soil size table (12 classes, modes, 3 numbers)
+# Why a setting has no limit beyond finite:
+#   phi_up, phi_lo   only the pair matters: phi_up must be above phi_lo
+#   ghl_power        exponent of u* - u*t_min, which is above 0 where it is used
+#   sigma_slope      slope inside 1 + slope * zeta
+#   impact_angle     argument of sin(2a) - 4 sin(a)^2; any finite angle gives a number
+# Rules with a reason beyond the name:
+#   gamma_shao       added inside the root of the threshold; a negative value gives a NaN threshold
+#   fecan_b          exponent of (w - wr), which is 0 at the dry edge; a negative exponent divides
+#                    by 0 there, and 0 is the smallest exponent for which H is 1 at the dry edge
+#   impact_wind      speed scale u0 = impact_wind * u*; its cube sets the sign of a flux term
+_RULES = {
+    "c_y": "nonneg",
+    "rhos": "positive",
+    "phl": "positive",
+    "rhop": "positive",
+    "f_shao": "nonneg",
+    "gamma_shao": "nonneg",
+    "c_white": "nonneg",
+    "c_lambda": "nonneg",
+    "raup_sig": "positive",
+    "raup_m": "positive",
+    "raup_beta": "nonneg",
+    "cover_cap": "below_one",
+    "imax": "count",
+    "jmax": "count",
+    "dref": "positive",
+    "phi_up": "any",
+    "phi_lo": "any",
+    "dcut": "positive",
+    "dbin": "edges",
+    "wr_thr": "table",
+    "noah_drysmc": "table_warn",
+    "ruc_drysmc": "table_warn",
+    "fecan_a": "table",
+    "fecan_b": "table",
+    "soil_psd_m": "modes",
+    "soil_psd_f": "modes",
+    "ghl_power": "any",
+    "sigma_scale": "nonneg",
+    "sigma_slope": "any",
+    "impact_angle": "any",
+    "impact_wind": "nonneg",
+    "impact_cubic": "nonneg",
+}
+_TABLE_RULE = {"wr_thr": "nonneg", "fecan_a": "nonneg", "fecan_b": "nonneg"}
+_TABLE_WARN = ("noah_drysmc", "ruc_drysmc")
+_RULE_TEXT = {
+    "any": "must be a finite number",
+    "nonneg": "must not be negative",
+    "positive": "must be positive",
+    "count": "must be an integer above 0",
+    "below_one": "must be 0 or more and below 1",
+}
+PSD_MIN_WEIGHT = (
+    1.0e-7  # psd_create skips a mode with a weight at or below this (eps in the Fortran)
+)
+
+
+def _show(value):
+    """The value for an error message: plain numbers, not `np.float64(...)`."""
+    try:
+        return repr(np.asarray(value, dtype=float).tolist())
+    except (TypeError, ValueError):
+        return repr(value)
+
+
+def _as_numbers(name, value):
+    try:
+        return np.asarray(value, dtype=float)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"{name} = {_show(value)}: must be a number or a table of numbers"
+        ) from None
+
+
+def _check_number(name, value, rule, each=False):
+    """Raise ValueError unless every element of `value` obeys `rule`."""
+    a = _as_numbers(name, value)
+    if not np.all(np.isfinite(a)):
+        raise ValueError(f"{name} = {_show(value)}: must be finite (not NaN or infinite)")
+    if rule == "count" and not (
+        isinstance(value, (int, np.integer)) and not isinstance(value, bool)
+    ):
+        good = False
+    else:
+        good = {
+            "any": True,
+            "nonneg": np.all(a >= 0.0),
+            "positive": np.all(a > 0.0),
+            "count": np.all(a > 0.0),
+            "below_one": np.all((a >= 0.0) & (a < 1.0)),
+        }[rule]
+    if not good:
+        raise ValueError(
+            f"{name} = {_show(value)}: " + ("each value " if each else "") + _RULE_TEXT[rule]
+        )
+    return a
+
+
+def _check_table(name, value, rule):
+    a = _as_numbers(name, value)
+    if a.shape != (N_SOIL,):
+        raise ValueError(
+            f"{name} = {_show(value)}: must be a list of {N_SOIL} numbers, one per soil class"
+        )
+    return _check_number(name, value, rule, each=True)
+
+
+def _check_modes(name, value):
+    """Soil size table: shape (12, modes, 3), each mode (weight, mean log-diameter, sigma)."""
+    a = _as_numbers(name, value)
+    if a.ndim != 3 or a.shape[0] != N_SOIL or a.shape[1] < 1 or a.shape[2] != 3:
+        raise ValueError(
+            f"{name}: must be a table of shape ({N_SOIL}, modes, 3) with the numbers "
+            f"(weight, mean log-diameter, sigma) of each mode, not shape {a.shape}"
+        )
+    if not np.all(np.isfinite(a)):
+        raise ValueError(f"{name}: must be finite (not NaN or infinite)")
+    if np.any(a[:, :, 0] < 0.0):
+        raise ValueError(f"{name}: a weight (first number of a mode) must not be negative")
+    if np.any(a[:, :, 2] < 0.0):
+        raise ValueError(f"{name}: a sigma (third number of a mode) must not be negative")
+    return a
+
+
+_SOURCE_WEIGHT_SUM = {
+    "soil_psd_m": [sum(mode[0] for mode in SOIL_PSD_M[name]) for name in SOIL_CLASS_NAMES],
+    "soil_psd_f": [sum(mode[0] for mode in SOIL_PSD_F[name]) for name in SOIL_CLASS_NAMES],
+}
+WEIGHT_SUM_TOLERANCE = 1.0e-6
+
+
+def _warn_weight_sums(name, table):
+    """Warn for each soil class whose mode weights do not sum to the source sum."""
+    sums = table[:, :, 0].sum(axis=1)
+    off = [
+        f"class {k + 1} ({SOIL_CLASS_NAMES[k]}) sums to {sums[k]:g}, source {source:g}"
+        for k, source in enumerate(_SOURCE_WEIGHT_SUM[name])
+        if abs(sums[k] - source) > WEIGHT_SUM_TOLERANCE
+    ]
+    if off:
+        warnings.warn(
+            f"{name}: the weights of " + "; ".join(off) + ". psd_create divides by the total, "
+            "so only the ratios of the weights matter",
+            ShaoDustWarning,
+            stacklevel=5,
+        )
+
+
+def _check_settings(s):
+    """Raise ValueError for a setting that cannot give a meaningful result (see `_RULES`).
+
+    A weight sum that differs from the source sum of its class gives a warning, not an error:
+    `psd_create` divides by the total, so only the ratios of the weights matter, and several
+    source classes do not sum to 1. The Fortran stop `wrong dust classes` of `initialize` keeps
+    its text, so `dbin` is not compared with the size grid here.
+    """
+    for name, rule in _RULES.items():
+        if rule not in ("edges", "table", "table_warn", "modes"):
+            _check_number(name, getattr(s, name), rule)
+    if not np.all(np.asarray(s.phi_up, dtype=float) > np.asarray(s.phi_lo, dtype=float)):
+        raise ValueError(
+            f"phi_up = {s.phi_up!r}, phi_lo = {s.phi_lo!r}: phi_up must be above phi_lo "
+            "(the size edges must increase)"
+        )
+    edges = _as_numbers("dbin", s.dbin)
+    if edges.shape != (N_BINS,):
+        raise ValueError(f"dbin = {_show(s.dbin)}: must be {N_BINS} diameters, one per dust bin")
+    edges = _check_number("dbin", s.dbin, "positive", each=True)
+    if not np.all(np.diff(edges) > 0.0):
+        raise ValueError(f"dbin = {_show(s.dbin)}: edges must increase")
+    for name, rule in _TABLE_RULE.items():
+        _check_table(name, getattr(s, name), rule)
+    negative = [
+        name for name in _TABLE_WARN if np.any(_check_table(name, getattr(s, name), "any") < 0.0)
+    ]
+    tables = {}
+    for name in ("soil_psd_m", "soil_psd_f"):
+        table = _check_modes(name, getattr(s, name))
+        if s.jmax > table.shape[1]:
+            raise ValueError(
+                f"jmax = {s.jmax!r}: must not exceed the number of modes of {name} "
+                f"({table.shape[1]})"
+            )
+        tables[name] = table
+        for k in range(N_SOIL):
+            modes = table[k, : int(s.jmax)]
+            if not np.any((modes[:, 0] > PSD_MIN_WEIGHT) & (modes[:, 2] != 0.0)):
+                raise ValueError(
+                    f"{name}: soil class {k + 1} ({SOIL_CLASS_NAMES[k]}) has no mode with a "
+                    f"weight above {PSD_MIN_WEIGHT:g} and a sigma that is not 0 among the first "
+                    f"jmax = {s.jmax!r} modes"
+                )
+    # Warnings last, so a table that raises does not warn first.
+    for name in negative:
+        warnings.warn(
+            f"{name} = {_show(getattr(s, name))}: a residual moisture must not be negative "
+            "(WRF reads this table from SOILPARM.TBL, so the calculation goes on)",
+            ShaoDustWarning,
+            stacklevel=4,
+        )
+    for name, table in tables.items():
+        _warn_weight_sums(name, table)
+
+
 @dataclass(frozen=True)
 class Shao2011Settings:
     c_y: float = field(
@@ -543,10 +769,87 @@ class Shao2011Settings:
                 value = value.copy()
                 value.setflags(write=False)
                 object.__setattr__(self, name, value)
+        _check_settings(self)
 
 
 def tunable_names(settings_class):
     return tuple(item.name for item in fields(settings_class))
+
+
+MISSING_LIMIT = 1.0e30  # a value of this size or more is a fill value (CESM and WRF use 1e36)
+
+
+def _is_missing(x):
+    """True where a value is NaN, infinite or a fill value (absolute value 1e30 or more)."""
+    try:
+        a = np.asarray(x, dtype=float)
+    except (TypeError, ValueError):
+        return np.zeros(np.shape(x), dtype=bool)
+    with np.errstate(invalid="ignore"):
+        return ~np.isfinite(a) | (np.abs(a) >= MISSING_LIMIT)
+
+
+# Inputs whose last axis holds parts (erod), soil classes or dust bins. A cell counts when any
+# of them is missing.
+_PARTS = ("erod", "soil_frac", "soil_top_cat", "dust", "emis_dust")
+
+
+def _warn_missing(entries, stacklevel=3):
+    """One `ShaoDustWarning` that names each input with missing values.
+
+    `entries` is a list of `(name, values, cells)`. A value counts only on the cells where the
+    calculation uses it. The last axis of an input in `_PARTS` holds its parts, and a cell counts
+    when any part is missing. An entry whose values are None is skipped.
+    """
+    found = []
+    for name, values, cells in entries:
+        if values is None:
+            continue
+        miss = _is_missing(values)
+        if name in _PARTS:
+            miss = np.any(miss, axis=-1)
+        count = int(np.count_nonzero(miss & cells))
+        if count:
+            found.append(f"{name} ({count} {'cell' if count == 1 else 'cells'})")
+    if found:
+        warnings.warn(
+            "missing values in: " + ", ".join(found), ShaoDustWarning, stacklevel=stacklevel
+        )
+
+
+def _emitting_cells(erod, soil_frac):
+    """`(active, can_emit)`: erod sum above 0, and active with some soil class fraction not 0.
+
+    A cell with erod 0 is skipped as a whole, so every other input may hold fill values there.
+    The sum of a cell with a missing erod part is not above 0, so the cell is not active; the
+    missing erod itself is counted in `_warn_missing`.
+    """
+    parts = np.asarray(erod, dtype=float)
+    with np.errstate(invalid="ignore"):
+        active = parts.sum(axis=-1) > 0.0
+    return active, active & (np.asarray(soil_frac) != 0.0).any(axis=-1)
+
+
+# psd keys the calculation reads, and the ones with one row per soil class (imod 3 does not
+# read psd_m and psd_f).
+_PSD_ROWS = ("dpsd_m", "dpsd_f", "psd_m", "psd_f")
+
+
+def _psd_entries(psd, soil_frac, active, can_emit, imod):
+    """`_warn_missing` entries for missing values in the size table `psd`.
+
+    A class row counts on the cells that have that class; `dm` counts on every cell that can
+    emit. `d`, `idst` and `bin_hi` are not read by the flux calculation.
+    """
+    entries = []
+    dm_missing = bool(np.any(_is_missing(psd["dm"])))
+    entries.append(("psd['dm']", np.nan if dm_missing else 0.0, can_emit))
+    present = (np.asarray(soil_frac) != 0.0) & active[..., None]
+    for key in _PSD_ROWS if imod != 3 else _PSD_ROWS[:2]:
+        rows = np.any(_is_missing(psd[key]), axis=-1)
+        cell = present[..., rows].any(axis=-1)
+        entries.append((f"psd['{key}']", np.where(cell, np.nan, 0.0), True))
+    return entries
 
 
 # ---------------------------------------------------------------------------
@@ -580,7 +883,7 @@ def psd_create(coeffs, settings=None):
 
     pp = np.zeros(settings.imax)
     for w, dln, sig in coeffs[: settings.jmax]:
-        if (w > 1.0e-7) and (sig != 0.0):
+        if (w > PSD_MIN_WEIGHT) and (sig != 0.0):
             pp += w * cn / sig * np.exp(-((np.log(dm) - dln) ** 2) / (2.0 * sig**2))
 
     dpsd = pp * (np.log(d[1:]) - np.log(d[:-1]))
@@ -692,6 +995,38 @@ def moisture_correction_fecan(w, wr, isl, settings=None):
 # ---------------------------------------------------------------------------
 # Initialization: build the static soil PSDs and bin index map once
 # ---------------------------------------------------------------------------
+# Settings that `initialize` reads. The size table `psd` remembers them (key `settings`).
+SETUP_SETTINGS = ("imax jmax dref phi_up phi_lo dcut dbin soil_psd_m soil_psd_f").split()
+
+
+def _same_setting(a, b):
+    """True if two setting values are equal; works for numbers, tuples and arrays."""
+    if a is b:
+        return True
+    try:
+        return bool(np.array_equal(np.asarray(a, dtype=float), np.asarray(b, dtype=float)))
+    except (TypeError, ValueError):
+        return bool(a == b)
+
+
+def _use_psd(psd, s):
+    """Check `psd` against the settings `s`; return `psd`.
+
+    A size table from `initialize` holds the settings that made it. If a setting that the table
+    uses differs from `s`, the table is old and ValueError is raised. A dict without that record
+    is used as given.
+    """
+    record = psd.get("settings")
+    if record is not None:
+        changed = [n for n in SETUP_SETTINGS if not _same_setting(record[n], getattr(s, n))]
+        if changed:
+            raise ValueError(
+                "psd was made with other settings (" + ", ".join(changed) + "): "
+                "call initialize(settings=...) again"
+            )
+    return psd
+
+
 def initialize(rhoa_ref=1.225, settings=None):
     """
     Build the static per-soil-class particle-size distributions and the
@@ -700,6 +1035,11 @@ def initialize(rhoa_ref=1.225, settings=None):
     No external files are required: the soil PSD coefficients are embedded
     (module_soilpsd.F). rhoa_ref is validated for the reporting interface;
     the timestep function uses the per-cell air density.
+
+    The table depends on the settings imax, jmax, dref, phi_up, phi_lo, dcut, dbin, soil_psd_m
+    and soil_psd_f. It keeps them (key `settings`), and `uoc_dust_driver` and
+    `dust_emission_shao2011` raise ValueError if they get the table with other settings. After
+    a change of one of these settings, call `initialize(settings=...)` again.
 
     Returns
     -------
@@ -711,6 +1051,7 @@ def initialize(rhoa_ref=1.225, settings=None):
             dpsd_f  [N_SOIL, IMAX]      fully-dispersed increments
             idst    int                 number of dust-size intervals (dm <= DCUT)
             bin_hi  [N_BINS]            inclusive upper interval index per bin
+            settings dict               the values of the settings above that made the table
     """
     settings = Shao2011Settings() if settings is None else settings
     d, dm, _, _, _ = psd_create(settings.soil_psd_m[0], settings)
@@ -729,6 +1070,10 @@ def initialize(rhoa_ref=1.225, settings=None):
 
     # number of dust-size intervals (dm <= DCUT), as in uoc_dust.F idst
     idst = int(np.count_nonzero(dm <= settings.dcut))
+    if idst < 1:
+        raise ValueError(
+            f"dcut = {settings.dcut!r}: below the smallest size interval ({dm[0]:g} micron)"
+        )
 
     # bin upper-index map: smallest interval index i (1-based on dm) whose
     # boundary d0[i] >= DBIN[n]; reproduces qf03_driver ibin via boundaries d.
@@ -743,7 +1088,15 @@ def initialize(rhoa_ref=1.225, settings=None):
         raise ValueError(f"[dust_shao2011] rhoa_ref out of range: {rhoa_ref}")
 
     return dict(
-        d=d, dm=dm, psd_m=psd_m, psd_f=psd_f, dpsd_m=dpsd_m, dpsd_f=dpsd_f, idst=idst, bin_hi=bin_hi
+        d=d,
+        dm=dm,
+        psd_m=psd_m,
+        psd_f=psd_f,
+        dpsd_m=dpsd_m,
+        dpsd_f=dpsd_f,
+        idst=idst,
+        bin_hi=bin_hi,
+        settings={name: getattr(settings, name) for name in SETUP_SETTINGS},
     )
 
 
@@ -780,6 +1133,7 @@ def _flux_and_diagnostics(
 ):
     """Evaluate Q:115-359 once and return rate, capped moisture and diagnostics."""
     settings = Shao2011Settings() if settings is None else settings
+    _use_psd(psd, settings)
     ustar, gwet, cf = (np.asarray(value, dtype=float) for value in (ustar, gwet, cf))
     erod, soil_frac, rhoa = (np.asarray(value, dtype=float) for value in (erod, soil_frac, rhoa))
     shape = ustar.shape
@@ -791,34 +1145,38 @@ def _flux_and_diagnostics(
         raise ValueError("[dust_shao2011] soil_frac must have 12 classes")
     if imod not in (1, 2, 3):
         raise ValueError("[dust_shao2011] imod must be 1, 2 or 3")
+    if np.any(_is_missing(sf_surface_physics)):
+        raise ValueError("[dust_shao2011] sf_surface_physics is missing (NaN, infinite or 1e30+)")
     if isltyp is not None and np.shape(isltyp) != shape:
         raise ValueError("[dust_shao2011] isltyp has wrong shape")
     active = erod.sum(axis=-1) > 0.0
-    if np.any((erod[active] < 0.0) | ~np.isfinite(erod[active])):
+    # Missing values (NaN, infinite, 1e30 or more) are named by `_warn_missing`, not here.
+    if np.any((erod[active] < 0.0) & ~_is_missing(erod[active])):
         warnings.warn(
             "[dust_shao2011] active erod has negative or nonfinite parts", ShaoDustWarning
         )
-    if np.any((cf[active] < 0.0) | (cf[active] > 100.0) | ~np.isfinite(cf[active])):
+    if np.any(((cf[active] < 0.0) | (cf[active] > 100.0)) & ~_is_missing(cf[active])):
         warnings.warn(
             "[dust_shao2011] active cover outside 0..100 percent or nonfinite", ShaoDustWarning
         )
-    if np.any((soil_frac[active] < 0.0) | ~np.isfinite(soil_frac[active])):
+    if np.any((soil_frac[active] < 0.0) & ~_is_missing(soil_frac[active])):
         warnings.warn(
             "[dust_shao2011] active soil fraction is negative or nonfinite", ShaoDustWarning
         )
     total_soil = np.zeros(shape)
     for c in range(N_SOIL):
         total_soil = total_soil + soil_frac[:, :, c]
-    if np.any(active & ((total_soil <= 0.0) | ~np.isfinite(total_soil))):
+    soil_missing = _is_missing(soil_frac).any(axis=-1)
+    if np.any(active & ~soil_missing & ((total_soil <= 0.0) | ~np.isfinite(total_soil))):
         warnings.warn("[dust_shao2011] active soil fraction sum is not positive", ShaoDustWarning)
     if np.any(active & (soil_frac != 0.0).any(axis=-1) & (gwet < 0.0)):
         raise ValueError("[dust_shao2011] soil moisture correction (h_c): w < 0")
-    if np.any(active & (gwet > 1.0)):
+    if np.any(active & (gwet > 1.0) & ~_is_missing(gwet)):
         warnings.warn("[dust_shao2011] active moisture > 1 reset to 1", ShaoDustWarning)
-    if np.any(active & ~np.isfinite(gwet)):
-        warnings.warn("[dust_shao2011] active moisture is nonfinite", ShaoDustWarning)
     changed_wet = np.where(active, np.minimum(gwet, 1.0), gwet)
-    if np.any(active & ((rhoa <= 0.0) | (ustar < 0.0) | ~np.isfinite(rhoa) | ~np.isfinite(ustar))):
+    if np.any(
+        active & (((rhoa <= 0.0) & ~_is_missing(rhoa)) | ((ustar < 0.0) & ~_is_missing(ustar)))
+    ):
         warnings.warn(
             "[dust_shao2011] active density or friction velocity is impossible", ShaoDustWarning
         )
@@ -928,7 +1286,11 @@ def _flux_and_diagnostics(
             "[dust_shao2011] all 12 soil fractions are zero; diagnostics undefined", ShaoDustWarning
         )
     if isltyp is not None and np.any(
-        active & np.isnan(moist_diag) & (soil_frac != 0.0).any(axis=-1)
+        active
+        & np.isnan(moist_diag)
+        & (soil_frac != 0.0).any(axis=-1)
+        & ~_is_missing(isltyp)
+        & ~_is_missing(gwet)
     ):
         warnings.warn(
             "[dust_shao2011] smois_cor undefined for zero-fraction isltyp", ShaoDustWarning
@@ -951,10 +1313,31 @@ def dust_emission_shao2011(
 
     `erod` has three parts on the last axis. `bems` in WRF is this rate times
     `dt` [kg m-2]. `imod` selects Shao 2001, 2004 or 2011 (1, 2 or 3).
+
+    `psd` must come from `initialize(settings=...)` with the same `settings`; otherwise
+    ValueError names the settings that differ.
+
+    Missing values (NaN, infinite or 1e30 or more) give one `ShaoDustWarning` that names each
+    input and its count of cells. An input counts only on the cells where it is used: a cell
+    with `erod` 0 is skipped, so mark water cells with `erod` 0. A missing `erod` counts on every
+    cell. A missing `sf_surface_physics` is an error. The calculation does not change.
     """
-    return _flux_and_diagnostics(
+    result = _flux_and_diagnostics(
         ustar, gwet, cf, erod, soil_frac, rhoa, psd, sf_surface_physics, imod, settings=settings
     )[0]
+    active, can_emit = _emitting_cells(erod, soil_frac)
+    _warn_missing(
+        [
+            ("erod", erod, True),
+            ("ustar", ustar, can_emit),
+            ("gwet", gwet, can_emit),
+            ("cf", cf, can_emit),
+            ("rhoa", rhoa, can_emit),
+            ("soil_frac", soil_frac, active),
+            *_psd_entries(psd, np.asarray(soil_frac), active, can_emit, imod),
+        ]
+    )
+    return result
 
 
 def uoc_dust_driver(
@@ -979,6 +1362,15 @@ def uoc_dust_driver(
     `dust` is [x,level,y,5] in ug/kg; `rho_phy` and `dz8w` are [x,level,y];
     `smois` and `soil_top_cat` are [x,soil,y]. Surface arrays are [x,y],
     `erod` is [x,y,3], and `emis_dust` is [x,y,5] in kg m-2.
+
+    `psd` must come from `initialize(settings=...)` with the same `settings`; otherwise
+    ValueError names the settings that differ.
+
+    Missing values (NaN, infinite or 1e30 or more) give one `ShaoDustWarning` that names each
+    argument and its count of cells. An argument counts only on the cells where it is used, and
+    only its first level, soil layer and 12 soil classes count. A cell with `erod` 0 is skipped,
+    so mark water cells with `erod` 0. A missing `erod` counts on every cell. A missing
+    `sf_surface_physics` is an error. The calculation does not change.
     """
     settings = Shao2011Settings() if settings is None else settings
     shape = np.shape(ust)
@@ -1020,6 +1412,7 @@ def uoc_dust_driver(
     )
     active = np.asarray(erod).sum(axis=-1) > 0.0
     wet[:, 0, :] = capped
+    _, can_emit = _emitting_cells(erod, soil)
     updated = np.array(dust, dtype=float, copy=True)
     emitted = np.array(emis_dust, dtype=float, copy=True)
     mass = flux * dt
@@ -1031,6 +1424,22 @@ def uoc_dust_driver(
     ) * 1.0e9
     emitted[active] += mass[active]
     emitted[~active] = 0.0
+    _warn_missing(
+        [
+            ("erod", erod, True),
+            ("ust", ust, can_emit),
+            ("smois", np.asarray(smois, dtype=float)[:, 0, :], can_emit),
+            ("vegfra", vegfra, can_emit),
+            ("isltyp", isltyp, can_emit),
+            ("rho_phy", np.asarray(rho_phy)[:, 0, :], active),
+            ("dz8w", np.asarray(dz8w)[:, 0, :], active),
+            ("dust", np.asarray(dust)[:, 0, :, :], active),
+            ("emis_dust", emis_dust, active),
+            ("dt", dt, active),
+            ("soil_top_cat", soil, active),
+            *_psd_entries(psd, soil, active, can_emit, imod),
+        ]
+    )
     return dict(
         dust=updated,
         emis_dust=emitted,

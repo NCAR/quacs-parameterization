@@ -75,6 +75,10 @@ These are the arguments of `afwa_dust_driver`, the WRF driver of the scheme. It 
 | `sand_nga` | NGA sand fraction, needed if `dust_soils=1` | 1 | `(x, y)` | external dataset |
 | `settings` | Tunable source coefficients. See `tunable_names(AfwaSettings)`. | - | - | constant |
 
+Missing values (NaN, infinite, or a fill value of 1e30 or more) give one `AfwaInputWarning` per call that names each input and its count of cells, for example `missing values in: ustar (12 cells), znt (1 cell)`. Only cells where the value is used count (land cells that can emit; an optional input only if its switch selects it), and a missing option switch such as `dust_veg` or `chem_opt` raises `ValueError`.
+The settings are checked when an `AfwaSettings` is made: a constant that cannot give a meaningful result raises `ValueError` with the field, the value and the rule, for example `loft_height = -10.0: must be positive`. The WRF namelist numbers `alpha`, `gamma`, `smtune` and `ustune` only warn for a value that WRF would still calculate with, and a table of fractions that does not sum to its source total (`distr_dust`, `frac_salt`) warns too.
+Mark water cells with `oro >= 1.5`: the flux there is 0 and the cell gives no warning.
+
 ## Outputs
 
 Destination is one of: MPAS-A state, MICM rate parameter, diagnostic.

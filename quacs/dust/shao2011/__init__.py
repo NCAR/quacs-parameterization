@@ -1,6 +1,7 @@
 """Shao 2011 dust emission. See README.md for inputs and outputs."""
 
 from .shao2011 import (
+    SETUP_SETTINGS,
     Shao2011Settings,
     ShaoDustWarning,
     dust_emission_shao2011,
@@ -15,6 +16,7 @@ from .shao2011 import (
 )
 
 __all__ = [
+    "SETUP_SETTINGS",
     "Shao2011Settings",
     "ShaoDustWarning",
     "dust_emission_shao2011",

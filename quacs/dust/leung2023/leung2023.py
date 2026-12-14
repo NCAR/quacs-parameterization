@@ -727,19 +727,24 @@ def leung_dust_driver(
         else np.broadcast_to(landunit_id, shape)
     )
     vegetation = np.where(lake, 0.0, np.asarray(tlai) + np.asarray(tsai))
-    mean_vai = np.empty(shape)
-    for unit in np.unique(ids):
-        members = ids == unit
-        # DUSTMod L455-L472: lake patches keep ttlai = 0 and still count.
-        included = members & active & (weight != 0.0)
-        total_weight = weight[included].sum()
-        if total_weight > 1.0 + s.weight_tolerance:
-            raise ValueError("DUSTMod.F90:473 landunit patch weight exceeds one")
-        mean_vai[members] = (
-            np.sum(vegetation[included] * weight[included]) / total_weight
-            if total_weight != 0
-            else np.nan
-        )
+    # DUSTMod L455-L472: lake patches keep ttlai = 0 and still count.
+    # One pass over the cells: label each cell with its land unit, then add
+    # weights and weighted vegetation per label in index order.
+    _, unit_of_cell = np.unique(ids, return_inverse=True)
+    unit_of_cell = np.reshape(unit_of_cell, -1)
+    n_units = unit_of_cell.max() + 1 if unit_of_cell.size else 0
+    included = (active & (weight != 0.0)).ravel()
+    unit_in = unit_of_cell[included]
+    weight_in = weight.ravel()[included]
+    total_weight = np.bincount(unit_in, weights=weight_in, minlength=n_units)
+    if np.any(total_weight > 1.0 + s.weight_tolerance):
+        raise ValueError("DUSTMod.F90:473 landunit patch weight exceeds one")
+    total_vai = np.bincount(
+        unit_in, weights=vegetation.ravel()[included] * weight_in, minlength=n_units
+    )
+    with np.errstate(divide="ignore", invalid="ignore"):
+        unit_mean = np.where(total_weight != 0, total_vai / total_weight, np.nan)
+    mean_vai = unit_mean[unit_of_cell].reshape(shape)
     allowed = (np.asarray(landunit_type) == 1) | (np.asarray(landunit_type) == 2)
     mobile = np.where(
         allowed & ~lake,

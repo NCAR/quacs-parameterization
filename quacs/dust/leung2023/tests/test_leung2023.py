@@ -1,5 +1,6 @@
 """Tests for quacs.dust.leung2023."""
 
+import time
 import warnings
 from dataclasses import fields, replace
 
@@ -113,6 +114,91 @@ def test_ctsm_landunit_mean_counts_lake_patch_as_bare(ctsm_cell):
     result = leung_dust_driver(**case)
     np.testing.assert_allclose(result["tlai_lu"], [[0.12, 0.12]])
     assert result["flx_mss_vrt_dst_tot"][0, 1] == 0.0
+
+
+def _ctsm_grid(ctsm_cell, shape, **overrides):
+    """Repeat the one-patch CTSM inputs over `shape`, then apply overrides."""
+    grid = {
+        key: np.broadcast_to(value, shape).copy() if isinstance(value, np.ndarray) else value
+        for key, value in ctsm_cell.items()
+    }
+    return {**grid, **overrides}
+
+
+def test_landunit_mean_matches_one_by_one_sum_over_mixed_patches(ctsm_cell):
+    # The mean vegetation index feeds every emission threshold. DUSTMod L450-L481
+    # adds patches one at a time per land unit, so a faster all-at-once sum must
+    # give the same mean for every patch mix the host can send.
+    rng = np.random.default_rng(42)
+    shape = (6, 50)
+    n = shape[0] * shape[1]
+    unit_numbers = np.array([3, 17, 18, 40, 1000, 7, 91, 2, 555, 12, 9999, 64, 31, 8, 77])
+    ids = rng.choice(unit_numbers, n)  # shuffled, non-consecutive, uneven patch counts
+    weight = np.zeros(n)
+    for unit in unit_numbers:
+        cells = np.flatnonzero(ids == unit)
+        weight[cells] = rng.uniform(0.1, 1.0, cells.size)
+        weight[cells] *= rng.uniform(0.3, 1.0) / weight[cells].sum()  # sums to less than 1
+    weight[rng.random(n) < 0.1] = 0.0
+    active = rng.random(n) > 0.2
+    lake = rng.random(n) < 0.15
+    # One land unit with no usable patch must give NaN, not zero.
+    empty_unit = unit_numbers[0]
+    active[ids == empty_unit] = False
+    tlai = rng.uniform(0.0, 1.5, n)
+    tsai = rng.uniform(0.0, 0.5, n)
+    case = _ctsm_grid(
+        ctsm_cell,
+        shape,
+        tlai=tlai.reshape(shape),
+        tsai=tsai.reshape(shape),
+        patch_active=active.reshape(shape),
+        patch_wtlunit=weight.reshape(shape),
+        lake=lake.reshape(shape),
+        landunit_id=ids.reshape(shape),
+    )
+    expected = np.full(n, np.nan)
+    for unit in unit_numbers:
+        members = np.flatnonzero(ids == unit)
+        total_weight = 0.0
+        total = 0.0
+        for i in members:  # index order, as in the Fortran patch loop
+            if active[i] and weight[i] != 0.0:
+                total_weight += weight[i]
+                total += (0.0 if lake[i] else tlai[i] + tsai[i]) * weight[i]
+        expected[members] = total / total_weight if total_weight != 0.0 else np.nan
+    # The mix must exercise every rule, or the comparison proves little.
+    assert np.isnan(expected).any() and (~np.isnan(expected)).any()
+    assert (lake & active & (weight != 0.0)).any()
+    result = leung_dust_driver(**case)
+    assert result["tlai_lu"].shape == shape
+    np.testing.assert_allclose(result["tlai_lu"].ravel(), expected, rtol=1e-12, atol=0.0)
+
+
+def test_one_overweight_landunit_among_many_good_ones_still_stops_the_run(ctsm_cell):
+    # DUSTMod L473 stops the whole run. A fast version must not let a single bad
+    # land unit hide behind hundreds of valid ones.
+    n_units = 500
+    shape = (n_units, 2)
+    ids = np.repeat(np.arange(n_units) * 3 + 1, 2).reshape(shape)
+    good = np.full(shape, 0.5)
+    leung_dust_driver(**_ctsm_grid(ctsm_cell, shape, patch_wtlunit=good, landunit_id=ids))
+    bad = good.copy()
+    bad[n_units // 2] = 0.6  # this land unit sums to 1.2
+    with pytest.raises(ValueError, match="DUSTMod.F90:473 landunit patch weight exceeds one"):
+        leung_dust_driver(**_ctsm_grid(ctsm_cell, shape, patch_wtlunit=bad, landunit_id=ids))
+
+
+def test_landunit_mean_runs_in_linear_time_for_200000_cells(ctsm_cell):
+    # Every cell its own land unit is the worst case for a per-unit mask loop,
+    # which needs about a minute here. Global grids hold this many patches.
+    shape = (400, 500)
+    case = _ctsm_grid(ctsm_cell, shape)
+    start = time.perf_counter()
+    result = leung_dust_driver(**case)
+    elapsed = time.perf_counter() - start
+    assert result["tlai_lu"].shape == shape
+    assert elapsed < 5.0
 
 
 def test_ctsm_drag_output_is_zero_above_vai_cutoff(ctsm_cell):

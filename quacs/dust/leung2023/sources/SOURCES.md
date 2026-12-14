@@ -51,8 +51,8 @@ Each cited line or range is one row. A Python line with two citations gives two 
 | 14 | leung2023.py:62 | DUSTMod.F90 | 596 | impact threshold uses dry threshold | 596 uses tmp2 (dry), not the wet factor | MATCH |
 | 15 | leung2023.py:65 | DUSTMod.F90 | 593 | Dp = 130 um in code | 593 uses 130.0e-6 | MATCH |
 | 16 | leung2023.py:67 | DUSTMod.F90 | 788 | stability hardcoded to 0 | 788 stblty(p) = 0 | MATCH |
-| 17 | leung2023.py:786 | DUSTMod.F90 | 758 | coastal discard, *1e-3 where land frac < 0.5 | 758 condition frac(g) < 0.5. The *1e-3 is on 759 | MATCH (note 1) |
-| 18 | leung2023.py:788 | DUSTMod.F90 | 829 | Zender bin partition, applied downstream | 829 loop over ndst, inside flx_mss_vrt_dst_prt block 826-834 | MATCH |
+| 17 | leung2023.py:791 | DUSTMod.F90 | 758 | coastal discard, *1e-3 where land frac < 0.5 | 758 condition frac(g) < 0.5. The *1e-3 is on 759 | MATCH (note 1) |
+| 18 | leung2023.py:793 | DUSTMod.F90 | 829 | Zender bin partition, applied downstream | 829 loop over ndst, inside flx_mss_vrt_dst_prt block 826-834 | MATCH |
 | 19 | leung2023.py:73 | DUSTMod.F90 | 382 | cst_slt = 2.61 declared, dead in this path | 382 declaration. The only other use, at 729, sits in a commented-out block | MATCH |
 | 20 | leung2023.py:114 | DUSTMod.F90 | 593 | S&L00 threshold | 593 | MATCH |
 | 21 | leung2023.py:118 | DUSTMod.F90 | 393 | DNS_SLT = 2650 | 393 dns_slt = 2650.0 | MATCH |

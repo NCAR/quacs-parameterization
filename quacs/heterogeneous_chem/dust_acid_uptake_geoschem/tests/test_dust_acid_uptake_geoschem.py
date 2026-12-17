@@ -13,6 +13,11 @@ from quacs.heterogeneous_chem import dust_acid_uptake_geoschem as package
 module = importlib.import_module(
     "quacs.heterogeneous_chem.dust_acid_uptake_geoschem.dust_acid_uptake_geoschem"
 )
+SOURCES = Path(__file__).resolve().parents[1] / "sources"
+# These tests compare the scheme with the original files.
+needs_sources = pytest.mark.skipif(
+    not SOURCES.is_dir(), reason="the original GEOS-Chem files are not in this repository"
+)
 
 
 def inputs(**changes):
@@ -79,9 +84,7 @@ def test_gate_blocks_all_acids_and_products(change):
 
 
 def _pinned_multiplier(irh, first, last, symbol):
-    source = (
-        (Path(__file__).parents[1] / "sources" / "GeosCore__dust_mod.F90").read_text().splitlines()
-    )
+    source = (SOURCES / "GeosCore__dust_mod.F90").read_text().splitlines()
     block = "\n".join(source[first - 1 : last])
     pattern = (
         r"(?:IF|ELSE IF)\s*\(IRH\s*>=\s*(\d+)\s*\)\s*THEN(.*?)(?=\n\s*(?:ELSE IF|ELSE\b|ENDIF))"
@@ -105,6 +108,7 @@ def _pinned_multiplier(irh, first, last, symbol):
     return 0.0
 
 
+@needs_sources
 @pytest.mark.parametrize(
     "rh",
     [
@@ -299,11 +303,10 @@ def test_two_bin_hand_calculation_covers_hno3_h2so4_split_and_kth():
     assert acid > 0 and h_resistance > 0
 
 
-def test_pinned_defaults_and_molar_masses():
+@needs_sources
+def test_molar_masses_match_the_pinned_species_table():
     s = module.DustAcidUptakeGeoschemSettings()
-    source = (
-        Path(__file__).parents[1] / "sources" / "run__shared__species_database.yml"
-    ).read_text()
+    source = (SOURCES / "run__shared__species_database.yml").read_text()
     for species, value in (
         ("SO2", s.mw_so2),
         ("SO4", s.mw_so4),
@@ -321,6 +324,10 @@ def test_pinned_defaults_and_molar_masses():
             )
             == value
         )
+
+
+def test_defaults_and_their_source_notes():
+    s = module.DustAcidUptakeGeoschemSettings()
     assert s.gamma_so2 == 2.5e-4
     assert s.gamma_hno3 == 5e-4
     assert s.gamma_h2so4 == 1

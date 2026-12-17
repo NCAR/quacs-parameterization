@@ -36,20 +36,20 @@ The run directory option `aciduptake` turns it on.
 
 ## Formulas and sources
 
-The source keys below identify the pinned files in `sources/`.
+The source keys below identify the original GEOS-Chem files. Each link goes to the exact version that this port follows.
 Line numbers refer to those files.
 
-| Key | Pinned file |
+| Key | Original file |
 |---|---|
-| DM | `GeosCore__dust_mod.F90` |
-| SM | `GeosCore__sulfate_mod.F90` |
-| CH | `GeosCore__chemistry_mod.F90` |
-| CM | `GeosCore__calc_met_mod.F90` |
-| IM | `GeosCore__input_mod.F90` |
-| PC | `Headers__physconstants.F90` |
-| SPDB | `run__shared__species_database.yml` |
-| CRT | `run__GCClassic__createRunDir.sh` |
-| HEMCO | `src__Extensions__hcox_dustl23m_mod.F90` |
+| DM | [`GeosCore/dust_mod.F90`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/GeosCore/dust_mod.F90) |
+| SM | [`GeosCore/sulfate_mod.F90`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/GeosCore/sulfate_mod.F90) |
+| CH | [`GeosCore/chemistry_mod.F90`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/GeosCore/chemistry_mod.F90) |
+| CM | [`GeosCore/calc_met_mod.F90`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/GeosCore/calc_met_mod.F90) |
+| IM | [`GeosCore/input_mod.F90`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/GeosCore/input_mod.F90) |
+| PC | [`Headers/physconstants.F90`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/Headers/physconstants.F90) |
+| SPDB | [`run/shared/species_database.yml`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/run/shared/species_database.yml) |
+| CRT | [`run/GCClassic/createRunDir.sh`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/run/GCClassic/createRunDir.sh) |
+| HEMCO | [`src/Extensions/hcox_dustl23m_mod.F90`](https://github.com/geoschem/HEMCO/blob/870e8802284d9e180b1a2b017ae6f5616cbbaedd/src/Extensions/hcox_dustl23m_mod.F90) |
 
 ### Order in the time step
 
@@ -353,5 +353,4 @@ Each setting must change an output.
 ## References
 
 - GEOS-Chem 14.8.0, commit `a4551f9`.
-- Pinned source files and their origin: `sources/SOURCES.md`.
 - Fairlie, T. D., Jacob, D. J., Dibb, J. E., Alexander, B., Avery, M. A., van Donkelaar, A., and Zhang, L. (2010). Impact of mineral dust on nitrate, sulfate, and ozone in transpacific Asian pollution plumes. Atmospheric Chemistry and Physics, 10, 3999-4012. https://doi.org/10.5194/acp-10-3999-2010. This is the scheme paper that the code names.

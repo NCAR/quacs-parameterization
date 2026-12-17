@@ -34,24 +34,24 @@ It uses the GEOS-Chem fullchem rate laws and the dry dust area.
 
 ## Formulas and sources
 
-The source keys below identify the pinned files in `sources/`.
+The source keys below identify the original GEOS-Chem files. Each link goes to the exact version that this port follows.
 
-| Key | Pinned file |
+| Key | Original file |
 |---|---|
-| UC | `GeosUtil__unitconv_mod.F90` |
-| AE | `GeosCore__aerosol_mod.F90` |
-| DM | `GeosCore__dust_mod.F90` |
-| FC | `GeosCore__fullchem_mod.F90` |
-| HS | `KPP__fullchem__fullchem_HetStateFuncs.F90` |
-| RL | `KPP__fullchem__fullchem_RateLawFuncs.F90` |
-| EQN | `KPP__fullchem__fullchem.eqn` |
-| UT | `KPP__fullchem__rateLawUtilFuncs.F90` |
-| SPDB | `run__shared__species_database.yml` |
-| DAT | `CHEM_INPUTS__Aerosol_Optics__v2025-03__dust.dat` |
-| IM | `GeosCore__input_mod.F90` |
-| SDM | `Headers__species_database_mod.F90` |
-| PC | `Headers__physconstants.F90` |
-| CFG | `run__GCClassic__geoschem_config.yml.templates__geoschem_config.yml.fullchem` |
+| UC | [`GeosUtil/unitconv_mod.F90`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/GeosUtil/unitconv_mod.F90) |
+| AE | [`GeosCore/aerosol_mod.F90`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/GeosCore/aerosol_mod.F90) |
+| DM | [`GeosCore/dust_mod.F90`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/GeosCore/dust_mod.F90) |
+| FC | [`GeosCore/fullchem_mod.F90`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/GeosCore/fullchem_mod.F90) |
+| HS | [`KPP/fullchem/fullchem_HetStateFuncs.F90`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/KPP/fullchem/fullchem_HetStateFuncs.F90) |
+| RL | [`KPP/fullchem/fullchem_RateLawFuncs.F90`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/KPP/fullchem/fullchem_RateLawFuncs.F90) |
+| EQN | [`KPP/fullchem/fullchem.eqn`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/KPP/fullchem/fullchem.eqn) |
+| UT | [`KPP/fullchem/rateLawUtilFuncs.F90`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/KPP/fullchem/rateLawUtilFuncs.F90) |
+| SPDB | [`run/shared/species_database.yml`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/run/shared/species_database.yml) |
+| DAT | [`CHEM_INPUTS/Aerosol_Optics/v2025-03/dust.dat`](http://geoschemdata.wustl.edu/ExtData/CHEM_INPUTS/Aerosol_Optics/v2025-03/dust.dat) |
+| IM | [`GeosCore/input_mod.F90`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/GeosCore/input_mod.F90) |
+| SDM | [`Headers/species_database_mod.F90`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/Headers/species_database_mod.F90) |
+| PC | [`Headers/physconstants.F90`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/Headers/physconstants.F90) |
+| CFG | [`run/GCClassic/geoschem_config.yml.templates/geoschem_config.yml.fullchem`](https://github.com/geoschem/geos-chem/blob/a4551f9442183bb572b23e9c2d362e2d34420d3a/run/GCClassic/geoschem_config.yml.templates/geoschem_config.yml.fullchem) |
 
 For each bin, `kg_box = dust_molmol_dry × AD / (AIRMW / MW_g)` (UC:1616,1619-1620).
 Then `SoilDust = kg_box / AIRVOL` (AE:628-634).
@@ -245,7 +245,6 @@ The tests check source defaults, each setting, rounding, masks, warning behavior
 ## References
 
 - GEOS-Chem 14.8.0 fullchem, commit `a4551f9`.
-- Pinned source files and their origin: `sources/SOURCES.md`.
 - Holmes, C. D., et al. (2019). The role of clouds in the tropospheric NOx cycle: A new modeling approach for cloud chemistry and its global implications. GRL, 46, 4980-4990. https://doi.org/10.1029/2019GL081990. Source of the dust gammas for NO2, NO3 and N2O5 (Table S1). GEOS-Chem commit `a73c9668` added them.
 - Crowley, J. N., et al. (2010). Evaluated kinetic and photochemical data for atmospheric chemistry: Volume V - heterogeneous reactions on solid substrates. ACP, 10, 9059-9223. https://doi.org/10.5194/acp-10-9059-2010. IUPAC values that Table S1 cites.
 - Mao, J., et al. (2013). Radical loss in the atmosphere from Cu-Fe redox coupling in aerosols. ACP, 13, 509-519. https://doi.org/10.5194/acp-13-509-2013. With Jacob (2000), the basis of gamma_HO2 = 0.2 (GEOS-Chem commit `8fac991c2`).

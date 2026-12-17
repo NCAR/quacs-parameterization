@@ -23,6 +23,10 @@ from quacs.heterogeneous_chem.dust_uptake_geoschem.dust_uptake_geoschem import (
 )
 
 SOURCES = Path(__file__).resolve().parents[1] / "sources"
+# These tests compare the defaults with the original files.
+needs_sources = pytest.mark.skipif(
+    not SOURCES.is_dir(), reason="the original GEOS-Chem files are not in this repository"
+)
 
 
 def cell(**updates):
@@ -98,6 +102,7 @@ def test_one_bin_molmol_dry_to_kg_conversion_uses_air_mass_and_molar_ratio_in_so
     assert result["k_ho2"] == pytest.approx(direct["k_ho2"])
 
 
+@needs_sources
 def test_default_radii_and_densities_are_read_from_the_pinned_tables():
     settings = DustUptakeGeoschemSettings()
     data = (SOURCES / "CHEM_INPUTS__Aerosol_Optics__v2025-03__dust.dat").read_text().splitlines()
@@ -116,6 +121,10 @@ def test_default_radii_and_densities_are_read_from_the_pinned_tables():
     assert settings.dust_mw_g == dust_mw
     physconstants = (SOURCES / "Headers__physconstants.F90").read_text().splitlines()
     assert settings.air_mw == float(physconstants[25].split("=")[1].split("_fp")[0])
+
+
+def test_defaults_and_their_source_notes():
+    settings = DustUptakeGeoschemSettings()
     assert (
         next(item.metadata["source"] for item in fields(settings) if item.name == "air_mw")
         == "PC:26"

@@ -5,7 +5,7 @@
 | **Status** | implemented |
 | **Target class** | Dust Emission Scheme |
 | **Contributors** | Chayan Roychoudhury |
-| **Original source** | CMAQ `CCTM/src/emis/emis/DUST_EMIS.F` (`get_dust_emis`, `dust_hflux`) and `lus_data_module.F`, [USEPA/CMAQ](https://github.com/USEPA/CMAQ), commit `9bd3734176479c2e49139fea98e1d5e8a16170e3` (no release tag) |
+| **Original source** | CMAQ `CCTM/src/emis/emis/DUST_EMIS.F` (`get_dust_emis`, `dust_hflux`) and `lus_data_module.F`, [USEPA/CMAQ](https://github.com/USEPA/CMAQ), CMAQ 5.5.0.4, the newest 5.5 patch, which GitHub marks as a pre-release (tag `CMAQv5.5.0.4_08Oct2026`, commit `1b70e0a395fc42cc34a4355807d39df1d3dbae84`) |
 
 This scheme computes the vertical flux of mineral dust in 2 size modes (accumulation and coarse).
 It follows the FENGSHA dust emission of CMAQ.
@@ -13,6 +13,11 @@ The horizontal saltation flux comes from the 10-m wind, the soil texture and the
 A drag partition for vegetation and a soil moisture correction reduce it.
 Fixed sandblasting factors turn it into a vertical flux, and fixed mass fractions split it into the 2 modes.
 It is a different scheme from the RRFS-SD FENGSHA in `quacs/dust/fengsha_rrfs`.
+
+The scheme follows CMAQ 5.5.0.4.
+The first CMAQ 5.5 release treats the land-use types "Dwarf Scrub" and "Shrub-Scrub" as barren land in `nlcd_modis` and `nlcd40`.
+CMAQ 5.5.0.1 corrected them to shrubland, and this scheme has the corrected tables.
+The dead vegetation option of CMAQ 6.0 (`CTM_BROWN_VEG`) is not included.
 
 Checked against the compiled pinned Fortran: 1596 test cases, no differences at 8-byte precision.
 

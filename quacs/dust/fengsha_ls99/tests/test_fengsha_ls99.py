@@ -743,7 +743,7 @@ def test_driver_desert_maps_for_each_landuse_scheme():
 
 
 def test_host_desert_columns_match_pinned_lus_map():
-    # lus_data_module.F:73-77,158-163,204-212,289-296 (1-based LUFRAC indices).
+    # lus_data_module.F:76-81,161-166,207-215,292-299 (1-based LUFRAC indices).
     expected = {
         "usgs24": (24, (8, 19, 22, 23)),
         "modis_noah": (20, (6, 7, 16, 20)),
@@ -841,6 +841,33 @@ def test_driver_merges_multiple_urban_and_forest_classes():
     n = LANDUSE_SCHEMES["nlcd_modis"]["n_dlcat"]
     assert np.isclose(out["diagnostics"][0, 0, 5 * (n + 1) + 6], 30.0)
     assert np.isclose(out["diagnostics"][0, 0, 5 * (n + 1) + 7], 40.0)
+
+
+LUS_DATA = (
+    Path(__file__).resolve().parents[1] / "sources" / "CCTM__src__emis__emis__lus_data_module.F"
+)
+
+
+def test_desert_maps_match_the_pinned_cmaq_source():
+    """Each desert map must equal the CMAQ source. Runs only where the source file exists."""
+    if not LUS_DATA.exists():
+        pytest.skip(f"CMAQ source file not present: {LUS_DATA}")
+    text = LUS_DATA.read_text()
+    for name in ("usgs24", "modis_noah", "nlcd_modis", "nlcd40"):
+        block = re.search(rf"integer :: dmap_{name}\(.*?/\)", text, re.S | re.I).group(0)
+        values = [int(v) for v in re.findall(r"(?:\(/|&)\s*(\d+)\s*(?:,|/\))", block)]
+        n = LANDUSE_SCHEMES[name]["n_dlcat"]
+        assert len(values) == n + 1, name  # the last value is the cropland slot
+        assert LANDUSE_SCHEMES[name]["dmap"] == values[:n], name
+
+
+@pytest.mark.parametrize("scheme", ["nlcd_modis", "nlcd40"])
+def test_scrub_land_acts_as_shrub_land(scheme):
+    """Dwarf Scrub and Shrub-Scrub are shrub land (class 1), as corrected in CMAQ 5.5.0.1."""
+    table = LANDUSE_SCHEMES[scheme]
+    classes = dict(zip(table["categories"], table["dmap"], strict=True))
+    assert classes["Dwarf Scrub"] == classes["Shrub-Scrub"] == classes["Open Shrublands"] == 1
+    assert classes["Barren or Sparsely Vegetated"] == 3
 
 
 AERO_DATA = Path(__file__).resolve().parents[1] / "sources" / "CCTM__src__aero__aero6__AERO_DATA.F"

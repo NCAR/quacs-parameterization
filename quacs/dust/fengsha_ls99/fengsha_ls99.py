@@ -233,7 +233,7 @@ LANDUSE_SCHEMES = {
             "Tundra",
             "Barren or Sparsely Vegetated",
         ],
-        "dmap": [1, 1, 3, 3, 3, 3, 3],
+        "dmap": [1, 1, 3, 1, 1, 3, 3],
     },
     "nlcd40": {
         "n_dlcat": 6,
@@ -245,7 +245,7 @@ LANDUSE_SCHEMES = {
             "Shrub-Scrub",
             "Barren or Sparsely Vegetated",
         ],
-        "dmap": [1, 1, 3, 3, 3, 3],
+        "dmap": [1, 1, 3, 1, 1, 3],
     },
 }
 

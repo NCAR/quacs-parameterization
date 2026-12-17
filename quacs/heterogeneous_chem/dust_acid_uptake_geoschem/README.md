@@ -5,7 +5,7 @@
 | **Status** | implemented |
 | **Target class** | Heterogeneous chemistry |
 | **Contributors** | Chayan Roychoudhury |
-| **Original source** | GEOS-Chem 14.8.0, [geoschem/geos-chem](https://github.com/geoschem/geos-chem), commit `a4551f9`, option `acid_uptake_on_dust` |
+| **Original source** | GEOS-Chem 14.8.0, [geoschem/geos-chem](https://github.com/geoschem/geos-chem), commit `a4551f9`, option `acid_uptake_on_dust`. MIT License, see [LICENSE](LICENSE) |
 
 This calculation moves SO2, HNO3, and H2SO4 gas onto seven mineral dust bins.
 It makes sulfate and nitrate on the dust and uses up the dust alkalinity.

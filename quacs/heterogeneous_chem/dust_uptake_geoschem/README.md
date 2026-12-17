@@ -5,7 +5,7 @@
 | **Status** | implemented |
 | **Target class** | Heterogeneous chemistry |
 | **Contributors** | Chayan Roychoudhury |
-| **Original source** | GEOS-Chem 14.8.0 fullchem, [geoschem/geos-chem](https://github.com/geoschem/geos-chem), commit `a4551f9` |
+| **Original source** | GEOS-Chem 14.8.0 fullchem, [geoschem/geos-chem](https://github.com/geoschem/geos-chem), commit `a4551f9`. MIT License, see [LICENSE](LICENSE) |
 
 This calculation gives dust uptake rates for HO2, N2O5, NO2, and NO3 on seven mineral dust bins.
 It uses the GEOS-Chem fullchem rate laws and the dry dust area.

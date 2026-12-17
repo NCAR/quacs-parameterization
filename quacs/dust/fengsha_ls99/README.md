@@ -144,6 +144,6 @@ The papers below come from the comments in the code. The module docstring cites 
 - Darmenova, K., et al. (2009). Development of a physically based dust emission module within the Weather Research and Forecasting (WRF) model. J. Geophys. Res.-Atmos., 114. https://doi.org/10.1029/2008JD011236
 - Xi, X., and Sokolik, I. N. (2015). Seasonal dynamics of threshold friction velocity and dust emission in Central Asia. J. Geophys. Res.-Atmos., 120, 1536-1564. https://doi.org/10.1002/2014JD022471.
   - Note: the code gives no title. This paper fits the three uses in the code (roughness density, monthly vegetation height and drag partition). The other 2015 paper by the same authors, 10.1002/2015JD024092, is about dust trends.
-- Marticorena and Bergametti [JGR, 1997], saltation flux constant, as cited in `sources/CCTM__src__emis__emis__DUST_EMIS.F:1241`. The code gives no title.
+- Marticorena and Bergametti [JGR, 1997], saltation flux constant, as cited in [`DUST_EMIS.F`, line 1241](https://github.com/USEPA/CMAQ/blob/1b70e0a395fc42cc34a4355807d39df1d3dbae84/CCTM/src/emis/emis/DUST_EMIS.F#L1241). The code gives no title.
 - Chatenet, B., Marticorena, B., Gomes, L., and Bergametti, G. (1996). Assessing the microped size distributions of desert soils erodible by wind. Sedimentology, 43, 901-911. https://doi.org/10.1111/j.1365-3091.1996.tb01509.x
 - Menut, L., et al. (2013). Impact of surface roughness and soil texture on mineral dust emission fluxes modeling. J. Geophys. Res.-Atmos., 118, 6505-6520. https://doi.org/10.1002/jgrd.50313

@@ -128,7 +128,7 @@ pytest quacs/dust/fengsha_rrfs
 
 ## References
 
-- Webb et al. (2020), Eq. 9, as cited in `sources/physics__smoke_dust__dust_fengsha_mod.F90:483`. The code gives no title.
+- Webb et al. (2020), Eq. 9, as cited in [`dust_fengsha_mod.F90`, line 483](https://github.com/ufs-community/ccpp-physics/blob/242a2fc0fce0fe71772e2b1a7dc76408fc96c6a7/physics/smoke_dust/dust_fengsha_mod.F90#L483). The code gives no title.
 - Marticorena, B. and Bergametti, G. (1995). Modeling the atmospheric dust cycle: 1. Design of a soil-derived dust emission scheme. J. Geophys. Res.-Atmos., 100, 16415-16430. https://doi.org/10.1029/95JD00690
 - Fécan, F., Marticorena, B., and Bergametti, G. (1999). Parametrization of the increase of the aeolian erosion threshold wind friction velocity due to soil moisture for arid and semi-arid areas. Ann. Geophys., 17, 149-157. https://doi.org/10.1007/s00585-999-0149-7
 - Kok, J. F. (2011). A scaling theory for the size distribution of emitted dust aerosols suggests climate models underestimate the size of the global dust cycle. PNAS, 108, 1016-1021. https://doi.org/10.1073/pnas.1014798108

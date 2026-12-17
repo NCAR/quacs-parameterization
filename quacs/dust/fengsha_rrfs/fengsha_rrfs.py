@@ -11,7 +11,7 @@ Lu & Shao (1999). Keep the two scripts distinct and label them by lineage.
 
 References:
     Webb et al. (2020), Eq. 9 (horizontal flux), as cited in
-    sources/physics__smoke_dust__dust_fengsha_mod.F90:483. The code gives no title.
+    physics/smoke_dust/dust_fengsha_mod.F90:483 of ccpp-physics. The code gives no title.
 
     Marticorena, B. and Bergametti, G. (1995). Modeling the atmospheric
     dust cycle: 1. J. Geophys. Res., 100, 16415-16430.
